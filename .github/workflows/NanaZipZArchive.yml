@@ -67,6 +67,14 @@ jobs:
         $bundle = Get-ChildItem -LiteralPath 'Output\Binaries\AppPackages' -Recurse -Filter '*.msixbundle' | Where-Object { $_.Name -notlike '*Debug*' } | Select-Object -First 1
         if (-not $bundle) { throw 'No .msixbundle was produced.' }
 
+        # The bundle name is not enough: inspect the packages inside it and refuse Debug builds.
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zip = [System.IO.Compression.ZipFile]::OpenRead($bundle.FullName)
+        $inner = @($zip.Entries | Where-Object { $_.FullName -match '\.(msix|appx)$' } | ForEach-Object { $_.FullName })
+        $zip.Dispose()
+        $inner | ForEach-Object { Write-Host "Inner package: $_" }
+        if ($inner | Where-Object { $_ -match 'Debug' }) { throw "Bundle $($bundle.Name) contains a Debug package." }
+
         $signtool = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction Stop |
             Sort-Object FullName -Descending | Select-Object -First 1
         $release = Join-Path $env:RUNNER_TEMP 'release'
