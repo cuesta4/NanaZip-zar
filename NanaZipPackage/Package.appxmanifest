@@ -19,13 +19,13 @@
   IgnorableNamespaces="uap rescap desktop uap2 uap3 com desktop4 desktop5 desktop6 desktop10 uap8 uap10 uap16 uap17">
 
   <Identity
-    Name="40174MouriNaruto.NanaZipPreview"
-    Publisher="CN=E310A153-74A9-4D81-800B-857A8D58408A"
+    Name="NanaZipZar"
+    Publisher="CN=NanaZip ZAR"
     Version="7.0.1882.0" />
 
   <Properties>
-    <DisplayName>NanaZip Preview</DisplayName>
-    <PublisherDisplayName>Kenji Mouri</PublisherDisplayName>
+    <DisplayName>NanaZip ZAR</DisplayName>
+    <PublisherDisplayName>NanaZip ZAR</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
     <uap10:PackageIntegrity>
       <uap10:Content Enforcement="on" />
@@ -54,7 +54,7 @@
       Executable="NanaZip.Modern.FileManager.exe"
       EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements
-        DisplayName="NanaZip Preview"
+        DisplayName="NanaZip ZAR"
         Description="NanaZip"
         BackgroundColor="transparent"
         Square150x150Logo="Assets\Square150x150Logo.png"
@@ -186,7 +186,7 @@
       EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements
         AppListEntry="none"
-        DisplayName="NanaZip Preview"
+        DisplayName="NanaZip ZAR"
         Description="NanaZip"
         BackgroundColor="transparent"
         Square150x150Logo="Assets\Square150x150Logo.png"
@@ -210,7 +210,7 @@
       EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements
         AppListEntry="none"
-        DisplayName="NanaZip Preview"
+        DisplayName="NanaZip ZAR"
         Description="NanaZip"
         BackgroundColor="transparent"
         Square150x150Logo="Assets\Square150x150Logo.png"
