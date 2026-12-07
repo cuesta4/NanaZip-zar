@@ -76,6 +76,9 @@
     <Filter Include="Extensions\ZSCodecs">
       <UniqueIdentifier>{c1700c83-d324-448c-99e2-b2cb2b51d3ad}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Extensions\ZArchive">
+      <UniqueIdentifier>{3e3cbacb-9a11-4dce-8988-f168e0a9821a}</UniqueIdentifier>
+    </Filter>
   </ItemGroup>
   <ItemGroup>
     <None Include="SevenZip\ASM\x86\7zAsm.asm">
@@ -935,6 +938,18 @@
     <ClCompile Include="SevenZip\CPP\Common\Sha1Reg.cpp">
       <Filter>SevenZip\CPP\Common</Filter>
     </ClCompile>
+    <ClCompile Include="Extensions\ZArchive\src\sha_256.c">
+      <Filter>Extensions\ZArchive</Filter>
+    </ClCompile>
+    <ClCompile Include="Extensions\ZArchive\src\zarchivereader.cpp">
+      <Filter>Extensions\ZArchive</Filter>
+    </ClCompile>
+    <ClCompile Include="Extensions\ZArchive\src\zarchivewriter.cpp">
+      <Filter>Extensions\ZArchive</Filter>
+    </ClCompile>
+    <ClCompile Include="Extensions\ZArchive\ZArchiveHandler.cpp">
+      <Filter>Extensions\ZArchive</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="SevenZip\C\7zCrc.h">
@@ -1680,6 +1695,18 @@
     </ClInclude>
     <ClInclude Include="SevenZip\C\Sha3.h">
       <Filter>SevenZip\C</Filter>
+    </ClInclude>
+    <ClInclude Include="Extensions\ZArchive\include\zarchive\zarchivecommon.h">
+      <Filter>Extensions\ZArchive</Filter>
+    </ClInclude>
+    <ClInclude Include="Extensions\ZArchive\include\zarchive\zarchivereader.h">
+      <Filter>Extensions\ZArchive</Filter>
+    </ClInclude>
+    <ClInclude Include="Extensions\ZArchive\include\zarchive\zarchivewriter.h">
+      <Filter>Extensions\ZArchive</Filter>
+    </ClInclude>
+    <ClInclude Include="Extensions\ZArchive\src\sha_256.h">
+      <Filter>Extensions\ZArchive</Filter>
     </ClInclude>
   </ItemGroup>
   <ItemGroup>

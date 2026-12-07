@@ -27,6 +27,9 @@ LZ4F_decompress
 
 ZSTD_isError
 ZSTD_maxCLevel
+ZSTD_compress
+ZSTD_compressBound
+ZSTD_decompress
 ZSTD_createCCtx
 ZSTD_createDCtx
 ZSTD_freeCCtx
