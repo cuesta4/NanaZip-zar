@@ -1,0 +1,65 @@
+From c94a8488eb21d407cf073f7992919d4e12d8ef8c Mon Sep 17 00:00:00 2001
+From: cuesta4 <49216888+cuesta4@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 15:49:54 -0300
+Subject: [PATCH 3/3] Use a separate package identity for this build
+
+Rename the package identity and publisher so this build can be installed
+next to, or instead of, the Store release without sharing the same
+package family. The publisher must match the code-signing certificate
+subject used to sign the release.
+---
+ NanaZipPackage/Package.appxmanifest | 14 +++++++-------
+ 1 file changed, 7 insertions(+), 7 deletions(-)
+
+diff --git a/NanaZipPackage/Package.appxmanifest b/NanaZipPackage/Package.appxmanifest
+index ce7288b6..eb03ddaa 100644
+--- a/NanaZipPackage/Package.appxmanifest
++++ b/NanaZipPackage/Package.appxmanifest
+@@ -19,13 +19,13 @@
+   IgnorableNamespaces="uap rescap desktop uap2 uap3 com desktop4 desktop5 desktop6 desktop10 uap8 uap10 uap16 uap17">
+ 
+   <Identity
+-    Name="40174MouriNaruto.NanaZipPreview"
+-    Publisher="CN=E310A153-74A9-4D81-800B-857A8D58408A"
++    Name="NanaZipZar"
++    Publisher="CN=NanaZip ZAR"
+     Version="7.0.1882.0" />
+ 
+   <Properties>
+-    <DisplayName>NanaZip Preview</DisplayName>
+-    <PublisherDisplayName>Kenji Mouri</PublisherDisplayName>
++    <DisplayName>NanaZip ZAR</DisplayName>
++    <PublisherDisplayName>NanaZip ZAR</PublisherDisplayName>
+     <Logo>Assets\StoreLogo.png</Logo>
+     <uap10:PackageIntegrity>
+       <uap10:Content Enforcement="on" />
+@@ -54,7 +54,7 @@
+       Executable="NanaZip.Modern.FileManager.exe"
+       EntryPoint="Windows.FullTrustApplication">
+       <uap:VisualElements
+-        DisplayName="NanaZip Preview"
++        DisplayName="NanaZip ZAR"
+         Description="NanaZip"
+         BackgroundColor="transparent"
+         Square150x150Logo="Assets\Square150x150Logo.png"
+@@ -186,7 +186,7 @@
+       EntryPoint="Windows.FullTrustApplication">
+       <uap:VisualElements
+         AppListEntry="none"
+-        DisplayName="NanaZip Preview"
++        DisplayName="NanaZip ZAR"
+         Description="NanaZip"
+         BackgroundColor="transparent"
+         Square150x150Logo="Assets\Square150x150Logo.png"
+@@ -210,7 +210,7 @@
+       EntryPoint="Windows.FullTrustApplication">
+       <uap:VisualElements
+         AppListEntry="none"
+-        DisplayName="NanaZip Preview"
++        DisplayName="NanaZip ZAR"
+         Description="NanaZip"
+         BackgroundColor="transparent"
+         Square150x150Logo="Assets\Square150x150Logo.png"
+-- 
+2.54.0.windows.1
+

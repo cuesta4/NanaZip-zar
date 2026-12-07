@@ -1,0 +1,2571 @@
+From 4fa8266768c8506d00f6700a927e29373f19a2c1 Mon Sep 17 00:00:00 2001
+From: cuesta4 <49216888+cuesta4@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 15:49:29 -0300
+Subject: [PATCH 1/3] Add ZArchive archive handler to NanaZip.Core
+
+Add the ZArchive (.zar, .wua) read and write handler, derived from
+Exzap/ZArchive under the MIT No Attribution license, and wire the sources
+into NanaZip.Core.vcxproj and its filters. Export the handler from
+NanaZip.Codecs.def.
+---
+ NanaZip.Codecs/NanaZip.Codecs.def             |   3 +
+ .../Extensions/ZArchive/ZArchiveHandler.cpp   | 718 ++++++++++++++++++
+ .../include/zarchive/zarchivecommon.h         | 393 ++++++++++
+ .../include/zarchive/zarchivereader.h         |  90 +++
+ .../include/zarchive/zarchivewriter.h         |  89 +++
+ .../Extensions/ZArchive/src/sha_256.c         | 240 ++++++
+ .../Extensions/ZArchive/src/sha_256.h         | 108 +++
+ .../ZArchive/src/zarchivereader.cpp           | 384 ++++++++++
+ .../ZArchive/src/zarchivewriter.cpp           | 365 +++++++++
+ NanaZip.Core/NanaZip.Core.vcxproj             |  11 +
+ NanaZip.Core/NanaZip.Core.vcxproj.filters     |  27 +
+ 11 files changed, 2428 insertions(+)
+ create mode 100644 NanaZip.Core/Extensions/ZArchive/ZArchiveHandler.cpp
+ create mode 100644 NanaZip.Core/Extensions/ZArchive/include/zarchive/zarchivecommon.h
+ create mode 100644 NanaZip.Core/Extensions/ZArchive/include/zarchive/zarchivereader.h
+ create mode 100644 NanaZip.Core/Extensions/ZArchive/include/zarchive/zarchivewriter.h
+ create mode 100644 NanaZip.Core/Extensions/ZArchive/src/sha_256.c
+ create mode 100644 NanaZip.Core/Extensions/ZArchive/src/sha_256.h
+ create mode 100644 NanaZip.Core/Extensions/ZArchive/src/zarchivereader.cpp
+ create mode 100644 NanaZip.Core/Extensions/ZArchive/src/zarchivewriter.cpp
+
+diff --git a/NanaZip.Codecs/NanaZip.Codecs.def b/NanaZip.Codecs/NanaZip.Codecs.def
+index 4573d302..058e96b3 100644
+--- a/NanaZip.Codecs/NanaZip.Codecs.def
++++ b/NanaZip.Codecs/NanaZip.Codecs.def
+@@ -27,6 +27,9 @@ LZ4F_decompress
+ 
+ ZSTD_isError
+ ZSTD_maxCLevel
++ZSTD_compress
++ZSTD_compressBound
++ZSTD_decompress
+ ZSTD_createCCtx
+ ZSTD_createDCtx
+ ZSTD_freeCCtx
+diff --git a/NanaZip.Core/Extensions/ZArchive/ZArchiveHandler.cpp b/NanaZip.Core/Extensions/ZArchive/ZArchiveHandler.cpp
+new file mode 100644
+index 00000000..a3278acf
+--- /dev/null
++++ b/NanaZip.Core/Extensions/ZArchive/ZArchiveHandler.cpp
+@@ -0,0 +1,718 @@
++// ZArchiveHandler.cpp
++
++#include "../../SevenZip/CPP/7zip/Archive/StdAfx.h"
++
++#include "../../SevenZip/CPP/Common/ComTry.h"
++#include "../../SevenZip/CPP/Common/MyCom.h"
++#include "../../SevenZip/CPP/Common/StringConvert.h"
++#include "../../SevenZip/CPP/7zip/ICoder.h"
++#include "../../SevenZip/CPP/Windows/PropVariant.h"
++#include "../../SevenZip/CPP/7zip/Archive/Common/ItemNameUtils.h"
++#include "../../SevenZip/CPP/7zip/Common/RegisterArc.h"
++
++#ifdef min
++#undef min
++#endif
++#ifdef max
++#undef max
++#endif
++
++#include "zarchive/zarchivecommon.h"
++#include "zarchive/zarchivereader.h"
++#include "zarchive/zarchivewriter.h"
++
++#include <algorithm>
++#include <cstdint>
++#include <istream>
++#include <limits>
++#include <memory>
++#include <streambuf>
++#include <string>
++#include <string_view>
++#include <vector>
++
++using namespace NWindows;
++
++namespace NArchive {
++namespace NZARCHIVE {
++
++static const UINT kPathCodePage = 1252;
++
++class CSevenZipStreamBuf final : public std::streambuf
++{
++public:
++  explicit CSevenZipStreamBuf(IInStream *stream)
++  {
++    _stream = stream;
++    if (!_stream)
++      return;
++
++    UInt64 position;
++    if (FAILED(_stream->Seek(0, STREAM_SEEK_END, &_size)))
++      return;
++    if (FAILED(_stream->Seek(0, STREAM_SEEK_SET, &position)) || position != 0)
++      return;
++
++    _position = 0;
++    _valid = true;
++  }
++
++  bool IsValid() const { return _valid; }
++  UInt64 GetSize() const { return _size; }
++
++protected:
++  std::streamsize xsgetn(char *data, std::streamsize count) override
++  {
++    if (!_valid || !data || count <= 0 || _position > _size)
++      return 0;
++
++    const UInt64 requested = static_cast<UInt64>(count);
++    const UInt64 available = _size - _position;
++    UInt64 remaining = std::min(requested, available);
++    if (remaining == 0)
++      return 0;
++
++    UInt64 position;
++    if (FAILED(_stream->Seek(static_cast<Int64>(_position), STREAM_SEEK_SET, &position)) ||
++        position != _position)
++      return 0;
++
++    std::streamsize total = 0;
++    while (remaining != 0)
++    {
++      const UInt32 chunk = static_cast<UInt32>(std::min<UInt64>(
++          remaining, std::numeric_limits<UInt32>::max()));
++      UInt32 processed = 0;
++      const HRESULT result = _stream->Read(data + total, chunk, &processed);
++      if (FAILED(result) || processed > chunk)
++        break;
++      if (processed == 0)
++        break;
++
++      _position += processed;
++      remaining -= processed;
++      total += processed;
++      if (result != S_OK)
++        break;
++    }
++    return total;
++  }
++
++  pos_type seekoff(
++      off_type offset,
++      std::ios_base::seekdir direction,
++      std::ios_base::openmode /* mode */) override
++  {
++    UInt64 base;
++    switch (direction)
++    {
++      case std::ios_base::beg: base = 0; break;
++      case std::ios_base::cur: base = _position; break;
++      case std::ios_base::end: base = _size; break;
++      default: return pos_type(off_type(-1));
++    }
++
++    UInt64 position;
++    if (!ApplyOffset(base, offset, position) || !SetPosition(position))
++      return pos_type(off_type(-1));
++    return pos_type(static_cast<off_type>(position));
++  }
++
++  pos_type seekpos(
++      pos_type position,
++      std::ios_base::openmode /* mode */) override
++  {
++    const off_type offset = static_cast<off_type>(position);
++    if (offset < 0 || !SetPosition(static_cast<UInt64>(offset)))
++      return pos_type(off_type(-1));
++    return position;
++  }
++
++private:
++  static bool ApplyOffset(UInt64 base, off_type offset, UInt64 &result)
++  {
++    if (offset >= 0)
++    {
++      const UInt64 delta = static_cast<UInt64>(offset);
++      if (delta > std::numeric_limits<UInt64>::max() - base)
++        return false;
++      result = base + delta;
++      return true;
++    }
++
++    const UInt64 delta = static_cast<UInt64>(-(offset + 1)) + 1;
++    if (delta > base)
++      return false;
++    result = base - delta;
++    return true;
++  }
++
++  bool SetPosition(UInt64 position)
++  {
++    if (!_valid || position > _size ||
++        position > static_cast<UInt64>(std::numeric_limits<Int64>::max()))
++      return false;
++
++    UInt64 actualPosition;
++    if (FAILED(_stream->Seek(static_cast<Int64>(position), STREAM_SEEK_SET, &actualPosition)) ||
++        actualPosition != position)
++      return false;
++    _position = position;
++    return true;
++  }
++
++  CMyComPtr<IInStream> _stream;
++  UInt64 _size = 0;
++  UInt64 _position = 0;
++  bool _valid = false;
++};
++
++class CSevenZipIStream final : public std::istream
++{
++public:
++  explicit CSevenZipIStream(IInStream *stream) : std::istream(nullptr), _buffer(stream)
++  {
++    rdbuf(&_buffer);
++    clear();
++    if (!_buffer.IsValid())
++      setstate(std::ios_base::badbit);
++  }
++
++  bool IsValid() const { return _buffer.IsValid(); }
++  UInt64 GetSize() const { return _buffer.GetSize(); }
++
++private:
++  CSevenZipStreamBuf _buffer;
++};
++
++struct CItem
++{
++  std::string Path;
++  bool IsDirectory = false;
++  UInt64 Size = 0;
++};
++
++static bool IsSafeName(std::string_view name)
++{
++  return !name.empty() && name != "." && name != ".." &&
++      name.find('/') == std::string_view::npos &&
++      name.find('\\') == std::string_view::npos &&
++      name.find('\0') == std::string_view::npos;
++}
++
++static bool IsSafePath(std::string_view path)
++{
++  if (path.empty() || path.front() == '/' || path.back() == '/')
++    return false;
++
++  size_t componentStart = 0;
++  for (size_t i = 0; i <= path.size(); i++)
++  {
++    if (i != path.size() && path[i] != '/')
++      continue;
++
++    const std::string_view component = path.substr(componentStart, i - componentStart);
++    if (!IsSafeName(component))
++      return false;
++    componentStart = i + 1;
++  }
++  return true;
++}
++
++static HRESULT WriteStream(ISequentialOutStream *stream, const Byte *data, UInt32 size)
++{
++  while (size != 0)
++  {
++    UInt32 processed = 0;
++    RINOK(stream->Write(data, size, &processed));
++    if (processed == 0 || processed > size)
++      return E_FAIL;
++    data += processed;
++    size -= processed;
++  }
++  return S_OK;
++}
++
++static void GetDisplayPath(const std::string &path, NCOM::CPropVariant &prop)
++{
++  // ZArchive specifies Windows-1252 path bytes and ASCII case folding.
++  AString encoded;
++  encoded.SetFrom_Chars_SizeT(path.data(), path.size());
++  UString unicode = MultiByteToUnicodeString(encoded, kPathCodePage);
++  NItemName::ReplaceToOsSlashes_Remove_TailSlash(unicode, true);
++  prop = unicode;
++}
++
++static HRESULT GetUpdatePath(
++    IArchiveUpdateCallback *updateCallback,
++    UInt32 index,
++    bool isDirectory,
++    std::string &path)
++{
++  NCOM::CPropVariant prop;
++  RINOK(updateCallback->GetProperty(index, kpidPath, &prop));
++  if (prop.vt != VT_BSTR || !prop.bstrVal)
++    return E_INVALIDARG;
++
++  UString unicode;
++  unicode.SetFromBstr(prop.bstrVal);
++  NItemName::ReplaceSlashes_OsToUnix(unicode);
++  if (unicode.IsEmpty())
++    return E_INVALIDARG;
++  for (unsigned i = 0; i < unicode.Len(); i++)
++    if (unicode[i] == 0)
++      return E_INVALIDARG;
++
++  if (isDirectory)
++  {
++    while (!unicode.IsEmpty() && unicode.Back() == L'/')
++      unicode.DeleteBack();
++  }
++  else if (unicode.Back() == L'/')
++    return E_INVALIDARG;
++
++  AString encoded;
++  UnicodeStringToMultiByte2(encoded, unicode, kPathCodePage);
++  path.assign(static_cast<const char *>(encoded), encoded.Len());
++  return IsSafePath(path) ? S_OK : E_INVALIDARG;
++}
++
++struct COutputContext
++{
++  ISequentialOutStream *Stream = nullptr;
++  UInt64 BytesWritten = 0;
++  HRESULT Result = S_OK;
++};
++
++static void NewOutputFile(const int32_t /* partIndex */, void * /* ctx */)
++{
++}
++
++static void WriteOutputData(const void *data, size_t length, void *ctx)
++{
++  COutputContext *context = static_cast<COutputContext *>(ctx);
++  if (FAILED(context->Result))
++    return;
++  if (!context->Stream)
++  {
++    context->Result = E_INVALIDARG;
++    return;
++  }
++
++  const Byte *current = static_cast<const Byte *>(data);
++  while (length != 0)
++  {
++    const UInt32 chunk = static_cast<UInt32>(std::min<size_t>(
++        length, std::numeric_limits<UInt32>::max()));
++    UInt32 processed = 0;
++    const HRESULT result = context->Stream->Write(current, chunk, &processed);
++    if (result != S_OK || processed == 0 || processed > chunk)
++    {
++      context->Result = FAILED(result) ? result : E_FAIL;
++      return;
++    }
++    if (processed > std::numeric_limits<UInt64>::max() - context->BytesWritten)
++    {
++      context->Result = E_FAIL;
++      return;
++    }
++    context->BytesWritten += processed;
++    current += processed;
++    length -= processed;
++  }
++}
++
++Z7_CLASS_IMP_CHandler_IInArchive_1(IOutArchive)
++  std::unique_ptr<ZArchiveReader> _reader;
++  std::vector<CItem> _items;
++  UInt64 _archiveSize = 0;
++
++  HRESULT BuildItems()
++  {
++    struct CWorkItem
++    {
++      ZArchiveNodeHandle Handle;
++      std::string Path;
++    };
++
++    std::vector<CWorkItem> pending;
++    pending.push_back({0, std::string()});
++
++    while (!pending.empty())
++    {
++      CWorkItem work = std::move(pending.back());
++      pending.pop_back();
++      const UInt32 entryCount = _reader->GetDirEntryCount(work.Handle);
++      for (UInt32 i = 0; i < entryCount; i++)
++      {
++        ZArchiveReader::DirEntry entry;
++        if (!_reader->GetDirEntry(work.Handle, i, entry) || !IsSafeName(entry.name))
++          return E_FAIL;
++
++        CItem item;
++        item.Path = work.Path;
++        if (!item.Path.empty())
++          item.Path += '/';
++        item.Path.append(entry.name.data(), entry.name.size());
++        item.IsDirectory = entry.isDirectory;
++        item.Size = entry.isFile ? entry.size : 0;
++        if (_items.size() >= std::numeric_limits<UInt32>::max())
++          return E_FAIL;
++        _items.push_back(item);
++
++        if (entry.isDirectory)
++        {
++          const ZArchiveNodeHandle child = _reader->LookUp(item.Path, false, true);
++          if (child == ZARCHIVE_INVALID_NODE)
++            return E_FAIL;
++          pending.push_back({child, std::move(item.Path)});
++        }
++      }
++    }
++    return S_OK;
++  }
++
++public:
++  static const Byte kProps[];
++  static const Byte kArcProps[];
++};
++
++const Byte CHandler::kProps[] =
++{
++  kpidPath,
++  kpidIsDir,
++  kpidSize
++};
++
++const Byte CHandler::kArcProps[] =
++{
++  kpidPhySize
++};
++
++IMP_IInArchive_Props
++IMP_IInArchive_ArcProps
++
++Z7_COM7F_IMF(CHandler::GetArchiveProperty(PROPID propID, PROPVARIANT *value))
++{
++  COM_TRY_BEGIN
++  NCOM::CPropVariant prop;
++  if (propID == kpidPhySize)
++    prop = _archiveSize;
++  prop.Detach(value);
++  return S_OK;
++  COM_TRY_END
++}
++
++Z7_COM7F_IMF(CHandler::GetNumberOfItems(UInt32 *numItems))
++{
++  *numItems = static_cast<UInt32>(_items.size());
++  return S_OK;
++}
++
++Z7_COM7F_IMF(CHandler::GetProperty(UInt32 index, PROPID propID, PROPVARIANT *value))
++{
++  COM_TRY_BEGIN
++  if (index >= _items.size())
++    return E_INVALIDARG;
++
++  NCOM::CPropVariant prop;
++  const CItem &item = _items[index];
++  switch (propID)
++  {
++    case kpidPath: GetDisplayPath(item.Path, prop); break;
++    case kpidIsDir: prop = item.IsDirectory; break;
++    case kpidSize: if (!item.IsDirectory) prop = item.Size; break;
++  }
++  prop.Detach(value);
++  return S_OK;
++  COM_TRY_END
++}
++
++API_FUNC_static_IsArc IsArc_ZArchive(const Byte * /* p */, size_t size)
++{
++  // ZArchive has a footer signature at EOF, so extension-gated Open() is the
++  // authoritative validation step.
++  return size == 0 ? k_IsArc_Res_NEED_MORE : k_IsArc_Res_YES;
++}
++}
++
++Z7_COM7F_IMF(CHandler::Open(
++    IInStream *stream,
++    const UInt64 * /* maxCheckStartPosition */,
++    IArchiveOpenCallback * /* openCallback */))
++{
++  COM_TRY_BEGIN
++  Close();
++  if (!stream)
++    return E_INVALIDARG;
++
++  std::unique_ptr<CSevenZipIStream> streamAdapter(new CSevenZipIStream(stream));
++  if (!streamAdapter->IsValid())
++    return S_FALSE;
++  _archiveSize = streamAdapter->GetSize();
++
++  std::unique_ptr<std::istream> input(streamAdapter.release());
++  std::unique_ptr<ZArchiveReader> reader(ZArchiveReader::OpenFromStream(std::move(input)));
++  if (!reader)
++  {
++    Close();
++    return S_FALSE;
++  }
++
++  _reader = std::move(reader);
++  const HRESULT result = BuildItems();
++  if (FAILED(result))
++  {
++    Close();
++    return result;
++  }
++  return S_OK;
++  COM_TRY_END
++}
++
++Z7_COM7F_IMF(CHandler::Close())
++{
++  _reader.reset();
++  _items.clear();
++  _archiveSize = 0;
++  return S_OK;
++}
++
++Z7_COM7F_IMF(CHandler::Extract(
++    const UInt32 *indices,
++    UInt32 numItems,
++    Int32 testMode,
++    IArchiveExtractCallback *extractCallback))
++{
++  COM_TRY_BEGIN
++  if (!extractCallback)
++    return E_INVALIDARG;
++  if (numItems == 0)
++    return S_OK;
++
++  const bool allFilesMode = numItems == (UInt32)(Int32)-1;
++  const UInt32 itemCount = allFilesMode ? static_cast<UInt32>(_items.size()) : numItems;
++  if (!allFilesMode && !indices)
++    return E_INVALIDARG;
++
++  UInt64 totalSize = 0;
++  for (UInt32 i = 0; i < itemCount; i++)
++  {
++    const UInt32 index = allFilesMode ? i : indices[i];
++    if (index >= _items.size())
++      return E_INVALIDARG;
++    const UInt64 size = _items[index].IsDirectory ? 0 : _items[index].Size;
++    if (size > std::numeric_limits<UInt64>::max() - totalSize)
++      return E_FAIL;
++    totalSize += size;
++  }
++  RINOK(extractCallback->SetTotal(totalSize));
++
++  const Int32 askMode = testMode ?
++      NExtract::NAskMode::kTest : NExtract::NAskMode::kExtract;
++  std::vector<Byte> buffer(_ZARCHIVE::COMPRESSED_BLOCK_SIZE);
++  UInt64 completed = 0;
++
++  for (UInt32 i = 0; i < itemCount; i++)
++  {
++    const UInt32 index = allFilesMode ? i : indices[i];
++    const CItem &item = _items[index];
++    CMyComPtr<ISequentialOutStream> output;
++    RINOK(extractCallback->GetStream(index, &output, askMode));
++
++    if (item.IsDirectory)
++    {
++      RINOK(extractCallback->PrepareOperation(askMode));
++      RINOK(extractCallback->SetOperationResult(NExtract::NOperationResult::kOK));
++      continue;
++    }
++    if (!testMode && !output)
++      continue;
++
++    RINOK(extractCallback->PrepareOperation(askMode));
++    Int32 operationResult = NExtract::NOperationResult::kOK;
++    const ZArchiveNodeHandle file = _reader->LookUp(item.Path, true, false);
++    if (file == ZARCHIVE_INVALID_NODE)
++      operationResult = NExtract::NOperationResult::kDataError;
++
++    UInt64 offset = 0;
++    while (operationResult == NExtract::NOperationResult::kOK && offset < item.Size)
++    {
++      const UInt32 request = static_cast<UInt32>(std::min<UInt64>(
++          item.Size - offset, buffer.size()));
++      const UInt64 read = _reader->ReadFromFile(file, offset, request, buffer.data());
++      if (read == 0 || read > request)
++      {
++        operationResult = NExtract::NOperationResult::kDataError;
++        break;
++      }
++      if (!testMode)
++      {
++        const HRESULT result = WriteStream(output, buffer.data(), static_cast<UInt32>(read));
++        if (FAILED(result))
++        {
++          operationResult = NExtract::NOperationResult::kUnavailable;
++          break;
++        }
++      }
++      offset += read;
++      completed += read;
++      RINOK(extractCallback->SetCompleted(&completed));
++    }
++    if (offset != item.Size)
++      operationResult = NExtract::NOperationResult::kDataError;
++    RINOK(extractCallback->SetOperationResult(operationResult));
++  }
++  return S_OK;
++  COM_TRY_END
++}
++
++Z7_COM7F_IMF(CHandler::UpdateItems(
++    ISequentialOutStream *outStream,
++    UInt32 numItems,
++    IArchiveUpdateCallback *updateCallback))
++{
++  COM_TRY_BEGIN
++  if (!outStream || !updateCallback)
++    return E_INVALIDARG;
++  if (_reader)
++    return E_NOTIMPL;
++
++  struct CUpdateItem
++  {
++    std::string Path;
++    UInt64 Size = 0;
++    bool IsDirectory = false;
++    bool NewData = false;
++  };
++
++  std::vector<CUpdateItem> items;
++  items.reserve(numItems);
++  UInt64 totalSize = 0;
++  for (UInt32 i = 0; i < numItems; i++)
++  {
++    Int32 newData = 0;
++    Int32 newProps = 0;
++    UInt32 indexInArchive = 0;
++    RINOK(updateCallback->GetUpdateItemInfo(
++        i, &newData, &newProps, &indexInArchive));
++    if (!newData && indexInArchive != (UInt32)(Int32)-1)
++      return E_NOTIMPL;
++
++    CUpdateItem item;
++    item.NewData = newData != 0;
++    {
++      NCOM::CPropVariant prop;
++      RINOK(updateCallback->GetProperty(i, kpidIsDir, &prop));
++      if (prop.vt == VT_EMPTY)
++        item.IsDirectory = false;
++      else if (prop.vt != VT_BOOL)
++        return E_INVALIDARG;
++      else
++        item.IsDirectory = prop.boolVal != VARIANT_FALSE;
++    }
++    RINOK(GetUpdatePath(updateCallback, i, item.IsDirectory, item.Path));
++
++    if (!item.IsDirectory)
++    {
++      NCOM::CPropVariant prop;
++      RINOK(updateCallback->GetProperty(i, kpidSize, &prop));
++      if (prop.vt != VT_UI8)
++        return E_INVALIDARG;
++      item.Size = prop.uhVal.QuadPart;
++      if (item.Size > std::numeric_limits<UInt64>::max() - totalSize)
++        return E_FAIL;
++      totalSize += item.Size;
++      if (!item.NewData)
++        return E_NOTIMPL;
++    }
++    items.push_back(std::move(item));
++    (void)newProps;
++  }
++
++  RINOK(updateCallback->SetTotal(totalSize));
++  COutputContext outputContext;
++  outputContext.Stream = outStream;
++  CMyComPtr<ICompressProgressInfo> progress;
++  updateCallback->QueryInterface(IID_ICompressProgressInfo, (void **)&progress);
++  ZArchiveWriter writer(NewOutputFile, WriteOutputData, &outputContext);
++  if (FAILED(outputContext.Result))
++    return outputContext.Result;
++
++  std::vector<Byte> buffer(_ZARCHIVE::COMPRESSED_BLOCK_SIZE);
++  UInt64 completed = 0;
++  for (UInt32 itemIndex = 0; itemIndex < items.size(); itemIndex++)
++  {
++    const CUpdateItem &item = items[itemIndex];
++    if (item.IsDirectory)
++    {
++      if (!writer.MakeDir(item.Path.c_str(), true))
++        return E_FAIL;
++      continue;
++    }
++
++    const size_t separator = item.Path.find_last_of('/');
++    if (separator != std::string::npos)
++    {
++      const std::string parent = item.Path.substr(0, separator);
++      if (!writer.MakeDir(parent.c_str(), true))
++        return E_FAIL;
++    }
++    if (!writer.StartNewFile(item.Path.c_str()))
++      return E_FAIL;
++
++    CMyComPtr<ISequentialInStream> input;
++    RINOK(updateCallback->GetStream(itemIndex, &input));
++    if (!input)
++      return E_FAIL;
++
++    UInt64 readSize = 0;
++    while (readSize < item.Size)
++    {
++      const UInt32 request = static_cast<UInt32>(std::min<UInt64>(
++          item.Size - readSize, buffer.size()));
++      UInt32 processed = 0;
++      RINOK(input->Read(buffer.data(), request, &processed));
++      if (processed == 0 || processed > request)
++        return E_FAIL;
++      writer.AppendData(buffer.data(), processed);
++      readSize += processed;
++      completed += processed;
++      RINOK(updateCallback->SetCompleted(&completed));
++      if (progress)
++        RINOK(progress->SetRatioInfo(&completed, &outputContext.BytesWritten));
++      if (writer.HasError() || FAILED(outputContext.Result))
++        return FAILED(outputContext.Result) ? outputContext.Result : E_FAIL;
++    }
++    if (readSize != item.Size)
++      return E_FAIL;
++  }
++
++  writer.Finalize();
++  if (writer.HasError() || FAILED(outputContext.Result))
++    return FAILED(outputContext.Result) ? outputContext.Result : E_FAIL;
++  if (progress)
++    RINOK(progress->SetRatioInfo(&completed, &outputContext.BytesWritten));
++  return updateCallback->SetOperationResult(NUpdate::NOperationResult::kOK);
++  COM_TRY_END
++}
++
++Z7_COM7F_IMF(CHandler::GetFileTimeType(UInt32 *type))
++{
++  *type = GET_FileTimeType_NotDefined_for_GetFileTimeType;
++  return S_OK;
++}
++
++IMP_CreateArcIn
++IMP_CreateArcOut
++REGISTER_ARC_R(
++  "zarchive", "zar wua", NULL, 0x20,
++  0, NULL,
++  0,
++  NArcInfoFlags::kBackwardOpen |
++      NArcInfoFlags::kByExtOnlyOpen,
++  0,
++  CreateArc, CreateArcOut,
++  IsArc_ZArchive)
++
++}}
+diff --git a/NanaZip.Core/Extensions/ZArchive/include/zarchive/zarchivecommon.h b/NanaZip.Core/Extensions/ZArchive/include/zarchive/zarchivecommon.h
+new file mode 100644
+index 00000000..0ca14f28
+--- /dev/null
++++ b/NanaZip.Core/Extensions/ZArchive/include/zarchive/zarchivecommon.h
+@@ -0,0 +1,393 @@
++/*
++ * Derived from Exzap/ZArchive, licensed under MIT No Attribution.
++ * https://github.com/Exzap/ZArchive
++ */
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++#include <string>
++#include <type_traits>
++#include <utility>
++#include <string_view>
++#include <cstring>
++
++/* Determine endianness */
++/* Original code by https://github.com/rofl0r */
++#if (defined __BYTE_ORDER__) && (defined __ORDER_LITTLE_ENDIAN__)
++# if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
++#  define ENDIANNESS_LE 1
++#  define ENDIANNESS_BE 0
++# elif __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
++#  define ENDIANNESS_LE 0
++#  define ENDIANNESS_BE 1
++# endif
++/* Try to derive from arch/compiler-specific macros */
++#elif defined(_X86_) || defined(__x86_64__) || defined(__i386__) || \
++      defined(__i486__) || defined(__i586__) || defined(__i686__) || \
++      defined(__MIPSEL) || defined(_MIPSEL) || defined(MIPSEL) || \
++      defined(__ARMEL__) || \
++      defined(__MSP430__) || \
++      (defined(__LITTLE_ENDIAN__) && __LITTLE_ENDIAN__ == 1) || \
++      (defined(_LITTLE_ENDIAN) && _LITTLE_ENDIAN == 1) || \
++      defined(_M_ARM) || defined(_M_ARM64) || \
++      defined(_M_IX86) || defined(_M_AMD64) /* MSVC */
++# define ENDIANNESS_LE 1
++# define ENDIANNESS_BE 0
++#elif defined(__MIPSEB) || defined(_MIPSEB) || defined(MIPSEB) || \
++      defined(__MICROBLAZEEB__) || defined(__ARMEB__) || \
++      (defined(__BIG_ENDIAN__) && __BIG_ENDIAN__ == 1) || \
++      (defined(_BIG_ENDIAN) && _BIG_ENDIAN == 1)
++# define ENDIANNESS_LE 0
++# define ENDIANNESS_BE 1
++/* Try to get it from a header */
++#else
++# if defined(__linux) || defined(__HAIKU__)
++#  include <endian.h>
++# elif defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__) || \
++       defined(__DragonFly__)
++#  include <sys/endian.h>
++# elif defined(__APPLE__)
++#  include <machine/endian.h>
++# endif
++#endif
++
++#ifndef ENDIANNESS_LE
++# undef ENDIANNESS_BE
++# if defined(__BYTE_ORDER) && defined(__LITTLE_ENDIAN)
++#  if __BYTE_ORDER == __LITTLE_ENDIAN
++#   define ENDIANNESS_LE 1
++#   define ENDIANNESS_BE 0
++#  elif __BYTE_ORDER == __BIG_ENDIAN
++#   define ENDIANNESS_LE 0
++#   define ENDIANNESS_BE 1
++#  endif
++# elif defined(BYTE_ORDER) && defined(LITTLE_ENDIAN)
++#  if BYTE_ORDER == LITTLE_ENDIAN
++#   define ENDIANNESS_LE 1
++#   define ENDIANNESS_BE 0
++#  elif BYTE_ORDER == BIG_ENDIAN
++#   define ENDIANNESS_LE 0
++#   define ENDIANNESS_BE 1
++#  endif
++# endif
++#endif
++
++namespace _ZARCHIVE
++{
++	inline constexpr size_t COMPRESSED_BLOCK_SIZE = 64 * 1024; // 64KiB
++	inline constexpr size_t ENTRIES_PER_OFFSETRECORD = 16; // must be aligned to two
++
++	template<class T, std::size_t... N>
++	constexpr T bswap_impl(T i, std::index_sequence<N...>)
++	{
++		return ((((i >> (N * 8)) & (T)(uint8_t)(-1)) << ((sizeof(T) - 1 - N) * 8)) | ...);
++	}
++
++	template<class T, class U = std::make_unsigned_t<T>>
++	constexpr T bswap(T i)
++	{
++		return (T)bswap_impl<U>((U)i, std::make_index_sequence<sizeof(T)>{});
++	}
++
++	template<class T>
++	inline T _store(const T src)
++	{
++#if ENDIANNESS_BE != 0
++		return src;
++#else
++		return bswap<T>(src);
++#endif
++	}
++
++	template<class T>
++	inline T _load(const T src)
++	{
++#if ENDIANNESS_BE != 0
++		return src;
++#else
++		return bswap<T>(src);
++#endif
++	}
++
++	struct CompressionOffsetRecord
++	{
++		// for every Nth entry we store the full 64bit offset, the blocks in between calculate the offset from the size array
++		uint64_t baseOffset;
++		uint16_t size[ENTRIES_PER_OFFSETRECORD]; // compressed size - 1
++
++		static void Serialize(const CompressionOffsetRecord* input, size_t count, CompressionOffsetRecord* output)
++		{
++			while (count)
++			{
++				output->baseOffset = _store(input->baseOffset);
++				for (size_t i = 0; i < ENTRIES_PER_OFFSETRECORD; i++)
++					output->size[i] = _store(input->size[i]);
++				input++;
++				output++;
++				count--;
++			}
++		}
++
++		static void Deserialize(CompressionOffsetRecord* input, size_t count, CompressionOffsetRecord* output)
++		{
++			Serialize(input, count, output);
++		}
++	};
++
++	static_assert(std::is_standard_layout<CompressionOffsetRecord>::value);
++	static_assert(sizeof(CompressionOffsetRecord) == (8 + 2 * 16));
++
++	struct FileDirectoryEntry
++	{
++		uint32_t nameOffsetAndTypeFlag; // MSB is type. 0 -> directory, 1 -> file. Lower 31 bit are the offset into the node name table
++		union
++		{
++			// note: Current serializer/deserializer code assumes both record types have the same data layout (three uint32_t) which allows for skipping a type check
++			struct
++			{
++				uint32_t fileOffsetLow;
++				uint32_t fileSizeLow;
++				uint32_t fileOffsetAndSizeHigh; // upper 16 bits -> file size extension, lower 16 bits -> file offset extension
++			}fileRecord;
++			struct
++			{
++				uint32_t nodeStartIndex;
++				uint32_t count;
++				uint32_t _reserved;
++			}directoryRecord;
++		};
++
++		void SetTypeAndNameOffset(bool isFile, uint32_t nameOffset)
++		{
++			nameOffsetAndTypeFlag = 0;
++			if (isFile)
++				nameOffsetAndTypeFlag |= 0x80000000;
++			else
++				nameOffsetAndTypeFlag &= ~0x80000000;
++			nameOffsetAndTypeFlag |= (nameOffset & 0x7FFFFFFF);
++		}
++
++		uint32_t GetNameOffset() const
++		{
++			return nameOffsetAndTypeFlag & 0x7FFFFFFF;
++		}
++
++		uint64_t GetFileOffset() const
++		{
++			uint64_t fileOffset = fileRecord.fileOffsetLow;
++			fileOffset |= ((uint64_t)(fileRecord.fileOffsetAndSizeHigh & 0xFFFF) << 32);
++			return fileOffset;
++		}
++
++		uint64_t GetFileSize() const
++		{
++			uint64_t fileSize = fileRecord.fileSizeLow;
++			fileSize |= ((uint64_t)(fileRecord.fileOffsetAndSizeHigh & 0xFFFF0000) << 16);
++			return fileSize;
++		}
++
++		void SetFileOffset(uint64_t fileOffset)
++		{
++			fileRecord.fileOffsetLow = (uint32_t)fileOffset;
++			fileRecord.fileOffsetAndSizeHigh &= 0xFFFF0000;
++			fileRecord.fileOffsetAndSizeHigh |= ((uint32_t)(fileOffset >> 32) & 0xFFFF);
++		}
++
++		void SetFileSize(uint64_t fileSize)
++		{
++			fileRecord.fileSizeLow = (uint32_t)fileSize;
++			fileRecord.fileOffsetAndSizeHigh &= 0x0000FFFF;
++			fileRecord.fileOffsetAndSizeHigh |= ((uint32_t)(fileSize >> 16) & 0xFFFF0000);
++		}
++
++		bool IsFile() const
++		{
++			return (nameOffsetAndTypeFlag & 0x80000000) != 0;
++		}
++
++		static void Serialize(const FileDirectoryEntry* input, size_t count, FileDirectoryEntry* output)
++		{
++			// Optimized method where we exploit the fact that fileRecord and dirRecord have the same layout:
++			while (count)
++			{
++				output->nameOffsetAndTypeFlag = _store(input->nameOffsetAndTypeFlag);
++				output->fileRecord.fileOffsetLow = _store(input->fileRecord.fileOffsetLow);
++				output->fileRecord.fileSizeLow = _store(input->fileRecord.fileSizeLow);
++				output->fileRecord.fileOffsetAndSizeHigh = _store(input->fileRecord.fileOffsetAndSizeHigh);
++				input++;
++				output++;
++				count--;
++			}
++
++			/* Generic implementation:
++			while (count)
++			{
++				if (input->IsFile())
++				{
++					output->fileRecord.fileOffsetLow = _store(input->fileRecord.fileOffsetLow);
++					output->fileRecord.fileSizeLow = _store(input->fileRecord.fileSizeLow);
++					output->fileRecord.fileOffsetAndSizeHigh = _store(input->fileRecord.fileOffsetAndSizeHigh);
++				}
++				else
++				{
++					output->directoryRecord.nodeStartIndex = _store(input->directoryRecord.nodeStartIndex);
++					output->directoryRecord.count = _store(input->directoryRecord.count);
++					output->directoryRecord._reserved = _store(input->directoryRecord._reserved);
++				}
++				output->nameOffsetAndTypeFlag = _store(input->nameOffsetAndTypeFlag);
++				input++;
++				output++;
++				count--;
++			}
++			*/
++		}
++
++		static void Deserialize(FileDirectoryEntry* input, size_t count, FileDirectoryEntry* output)
++		{
++			Serialize(input, count, output);
++		}
++	};
++
++	static_assert(std::is_standard_layout<FileDirectoryEntry>::value);
++	static_assert(sizeof(FileDirectoryEntry) == 16);
++
++	struct Footer
++	{
++		static inline uint32_t kMagic = 0x169f52d6;
++		static inline uint32_t kVersion1 = 0x61bf3a01; // also acts as an extended magic
++
++		struct OffsetInfo
++		{
++			uint64_t offset;
++			uint64_t size;
++
++			bool IsWithinValidRange(uint64_t fileSize) const
++			{
++				return offset <= fileSize && size <= (fileSize - offset);
++			}
++		};
++
++		OffsetInfo sectionCompressedData;
++		OffsetInfo sectionOffsetRecords;
++		OffsetInfo sectionNames;
++		OffsetInfo sectionFileTree;
++		OffsetInfo sectionMetaDirectory;
++		OffsetInfo sectionMetaData;
++		uint8_t integrityHash[32];
++		uint64_t totalSize;
++		uint32_t version;
++		uint32_t magic;
++
++		static void Serialize(const Footer* input, Footer* output)
++		{
++			output->magic = _store(input->magic);
++			output->version = _store(input->version);
++			output->totalSize = _store(input->totalSize);
++			output->sectionCompressedData.offset = _store(input->sectionCompressedData.offset);
++			output->sectionCompressedData.size = _store(input->sectionCompressedData.size);
++			output->sectionOffsetRecords.offset = _store(input->sectionOffsetRecords.offset);
++			output->sectionOffsetRecords.size = _store(input->sectionOffsetRecords.size);
++			output->sectionNames.offset = _store(input->sectionNames.offset);
++			output->sectionNames.size = _store(input->sectionNames.size);
++			output->sectionFileTree.offset = _store(input->sectionFileTree.offset);
++			output->sectionFileTree.size = _store(input->sectionFileTree.size);
++			output->sectionMetaDirectory.offset = _store(input->sectionMetaDirectory.offset);
++			output->sectionMetaDirectory.size = _store(input->sectionMetaDirectory.size);
++			output->sectionMetaData.offset = _store(input->sectionMetaData.offset);
++			output->sectionMetaData.size = _store(input->sectionMetaData.size);
++			memcpy(output->integrityHash, input->integrityHash, 32);
++		}
++
++		static void Deserialize(Footer* input, Footer* output)
++		{
++			Serialize(input, output);
++		}
++	};
++
++	static_assert(sizeof(Footer) == (16 * 6 + 32 + 8 + 4 + 4));
++
++	inline bool GetNextPathNode(std::string_view& pathParser, std::string_view& node)
++	{
++		// skip leading slashes
++		while (!pathParser.empty() && (pathParser.front() == '/' || pathParser.front() == '\\'))
++			pathParser.remove_prefix(1);
++		if (pathParser.empty())
++			return false;
++		// the next slash is the delimiter
++		size_t index = 0;
++		for (index = 0; index < pathParser.size(); index++)
++		{
++			if (pathParser[index] == '/' || pathParser[index] == '\\')
++				break;
++		}
++		node = std::basic_string_view<char>(pathParser.data(), index);
++		pathParser.remove_prefix(index);
++		return true;
++	}
++
++	inline void SplitFilenameFromPath(std::string_view& pathInOut, std::string_view& filename)
++	{
++		if (pathInOut.empty())
++		{
++			filename = pathInOut;
++			return;
++		}
++		// scan backwards until the first slash, this is where the filename starts
++		// if there is no slash then stop at index zero
++		size_t index = pathInOut.size() - 1;
++		while (true)
++		{
++			if (pathInOut[index] == '/' || pathInOut[index] == '\\')
++			{
++				index++; // slash isn't part of the filename
++				break;
++			}
++			if (index == 0)
++				break;
++			index--;
++		}
++		filename = std::basic_string_view<char>(pathInOut.data() + index, pathInOut.size() - index);
++		pathInOut.remove_suffix(pathInOut.size() - index);
++	}
++
++	inline bool CompareNodeNameBool(std::string_view n1, std::string_view n2)
++	{
++		if (n1.size() != n2.size())
++			return false;
++		for (size_t i = 0; i < n1.size(); i++)
++		{
++			char c1 = n1[i];
++			char c2 = n2[i];
++			if (c1 >= 'A' && c1 <= 'Z')
++				c1 -= ('A' - 'a');
++			if (c2 >= 'A' && c2 <= 'Z')
++				c2 -= ('A' - 'a');
++			if (c1 != c2)
++				return false;
++		}
++		return true;
++	}
++
++	inline int CompareNodeName(std::string_view n1, std::string_view n2)
++	{
++		for (size_t i = 0; i < std::min(n1.size(), n2.size()); i++)
++		{
++			char c1 = n1[i];
++			char c2 = n2[i];
++			if (c1 >= 'A' && c1 <= 'Z')
++				c1 -= ('A' - 'a');
++			if (c2 >= 'A' && c2 <= 'Z')
++				c2 -= ('A' - 'a');
++			if (c1 != c2)
++				return (int)(uint8_t)c2 - (int)(uint8_t)c1;
++		}
++		if (n1.size() < n2.size())
++			return 1;
++		if (n1.size() > n2.size())
++			return -1;
++		return 0;
++	}
++
++};
++
+diff --git a/NanaZip.Core/Extensions/ZArchive/include/zarchive/zarchivereader.h b/NanaZip.Core/Extensions/ZArchive/include/zarchive/zarchivereader.h
+new file mode 100644
+index 00000000..baf647f8
+--- /dev/null
++++ b/NanaZip.Core/Extensions/ZArchive/include/zarchive/zarchivereader.h
+@@ -0,0 +1,90 @@
++/*
++ * Derived from Exzap/ZArchive, licensed under MIT No Attribution.
++ * https://github.com/Exzap/ZArchive
++ */
++#pragma once
++
++#include <cstdint>
++#include <memory>
++#include <vector>
++#include <string_view>
++#include <unordered_map>
++#include <mutex>
++
++#include <filesystem>
++#include <istream>
++
++#include "zarchivecommon.h"
++
++using ZArchiveNodeHandle = uint32_t;
++
++static inline ZArchiveNodeHandle ZARCHIVE_INVALID_NODE = 0xFFFFFFFF;
++
++class ZArchiveReader
++{
++public:
++	struct DirEntry
++	{
++		std::string_view name;
++		bool isFile;
++		bool isDirectory;
++		uint64_t size; // only valid for directories
++	};
++
++	static ZArchiveReader* OpenFromFile(const std::filesystem::path& path);
++	static ZArchiveReader* OpenFromStream(std::unique_ptr<std::istream>&& stream);
++
++	~ZArchiveReader();
++
++	ZArchiveNodeHandle LookUp(std::string_view path, bool allowFile = true, bool allowDirectory = true);
++	bool IsDirectory(ZArchiveNodeHandle nodeHandle) const;
++	bool IsFile(ZArchiveNodeHandle nodeHandle) const;
++
++	// directory operations
++	uint32_t GetDirEntryCount(ZArchiveNodeHandle nodeHandle) const;
++	bool GetDirEntry(ZArchiveNodeHandle nodeHandle, uint32_t index, DirEntry& dirEntry) const;
++
++	// file operations
++	uint64_t GetFileSize(ZArchiveNodeHandle nodeHandle);
++	uint64_t ReadFromFile(ZArchiveNodeHandle nodeHandle, uint64_t offset, uint64_t length, void* buffer);
++
++private:
++	struct CacheBlock
++	{
++		uint8_t* data;
++		uint64_t blockIndex;
++		// linked-list for LRU
++		CacheBlock* prev;
++		CacheBlock* next;
++	};
++
++	std::mutex m_accessMutex;
++
++	std::vector<uint8_t> m_cacheDataBuffer;
++	std::vector<CacheBlock> m_cacheBlocks;
++	CacheBlock* m_lruChainFirst;
++	CacheBlock* m_lruChainLast;
++	std::unordered_map<uint64_t, CacheBlock*> m_blockLookup;
++
++	ZArchiveReader(std::unique_ptr<std::istream>&& stream, std::vector<_ZARCHIVE::CompressionOffsetRecord>&& offsetRecords, std::vector<uint8_t>&& nameTable, std::vector<_ZARCHIVE::FileDirectoryEntry>&& fileTree, uint64_t compressedDataOffset, uint64_t compressedDataSize);
++
++	CacheBlock* GetCachedBlock(uint64_t blockIndex);
++	CacheBlock* RecycleLRUBlock(uint64_t newBlockIndex);
++	void MarkBlockAsMRU(CacheBlock* block);
++
++	void RegisterBlock(CacheBlock* block, uint64_t blockIndex);
++	void UnregisterBlock(CacheBlock* block);
++	bool LoadBlock(CacheBlock* block);
++
++	static std::string_view GetName(const std::vector<uint8_t>& nameTable, uint32_t nameOffset);
++
++	std::unique_ptr<std::istream> m_stream;
++	std::vector<_ZARCHIVE::CompressionOffsetRecord> m_offsetRecords;
++	std::vector<uint8_t> m_nameTable;
++	std::vector<_ZARCHIVE::FileDirectoryEntry> m_fileTree;
++	uint64_t m_compressedDataOffset;
++	uint64_t m_compressedDataSize;
++	uint64_t m_blockCount;
++
++	std::vector<uint8_t> m_blockDecompressionBuffer;
++};
+diff --git a/NanaZip.Core/Extensions/ZArchive/include/zarchive/zarchivewriter.h b/NanaZip.Core/Extensions/ZArchive/include/zarchive/zarchivewriter.h
+new file mode 100644
+index 00000000..1d26e6bd
+--- /dev/null
++++ b/NanaZip.Core/Extensions/ZArchive/include/zarchive/zarchivewriter.h
+@@ -0,0 +1,89 @@
++/*
++ * Derived from Exzap/ZArchive, licensed under MIT No Attribution.
++ * https://github.com/Exzap/ZArchive
++ */
++#pragma once
++
++#include <cstdint>
++#include <vector>
++#include <string_view>
++#include <unordered_map>
++
++#include "zarchivecommon.h"
++
++class ZArchiveWriter
++{
++	struct PathNode
++	{
++		PathNode() : isFile(false), nameIndex(0xFFFFFFFF) {};
++		PathNode(bool isFile, uint32_t nameIndex) : isFile(isFile), nameIndex(nameIndex) {};
++
++		bool isFile;
++		uint32_t nameIndex; // index in m_nodeNames
++
++		std::vector<PathNode*> subnodes;
++
++		// file properties
++		uint64_t fileOffset{};
++		uint64_t fileSize{};
++		// directory properties
++		uint32_t nodeStartIndex{};
++	};
++
++public:
++	typedef void(*CB_NewOutputFile)(const int32_t partIndex, void* ctx);
++	typedef void(*CB_WriteOutputData)(const void* data, size_t length, void* ctx);
++
++	ZArchiveWriter(CB_NewOutputFile cbNewOutputFile, CB_WriteOutputData cbWriteOutputData, void* ctx);
++	~ZArchiveWriter();
++
++	bool HasError() const { return m_hasError; }
++
++	bool StartNewFile(const char* path); // creates a new virtual file and makes it active
++	void AppendData(const void* data, size_t size); // appends data to currently active file
++	bool MakeDir(const char* path, bool recursive = false);
++	void Finalize();
++
++private:
++	PathNode* GetNodeByPath(PathNode* root, std::string_view path);
++	PathNode* FindSubnodeByName(PathNode* parent, std::string_view nodeName);
++
++	uint32_t CreateNameEntry(std::string_view name);
++
++	void OutputData(const void* data, size_t length);
++	uint64_t GetCurrentOutputOffset() const;
++
++	void StoreBlock(const uint8_t* uncompressedData);
++
++	void WriteOffsetRecords();
++	void WriteNameTable();
++	void WriteFileTree();
++	void WriteMetaData();
++	void WriteFooter();
++
++private:
++	// callbacks
++	CB_NewOutputFile m_cbNewOutputFile;
++	CB_WriteOutputData m_cbWriteOutputData;
++	void* m_cbCtx;
++	// file tree
++	PathNode m_rootNode;
++	PathNode* m_currentFileNode{ nullptr };
++	std::vector<std::string> m_nodeNames;
++	std::vector<uint32_t> m_nodeNameOffsets;
++	std::unordered_map<std::string, uint32_t> m_nodeNameLookup;
++	// footer
++	_ZARCHIVE::Footer m_footer;
++	// writes and compression
++	std::vector<uint8_t> m_currentWriteBuffer;
++	std::vector<uint8_t> m_compressionBuffer;
++	uint64_t m_currentCompressedWriteIndex{ 0 }; // output file write index
++	uint64_t m_currentInputOffset{ 0 }; // current offset within uncompressed file data
++	// uncompressed-to-compressed offset records
++	uint64_t m_numWrittenOffsetRecords{ 0 };
++	std::vector<_ZARCHIVE::CompressionOffsetRecord> m_compressionOffsetRecord;
++	// hashing
++	struct Sha_256* m_mainShaCtx{};
++	uint8_t m_integritySha[32];
++	bool m_hasError{ false };
++};
+diff --git a/NanaZip.Core/Extensions/ZArchive/src/sha_256.c b/NanaZip.Core/Extensions/ZArchive/src/sha_256.c
+new file mode 100644
+index 00000000..3928e682
+--- /dev/null
++++ b/NanaZip.Core/Extensions/ZArchive/src/sha_256.c
+@@ -0,0 +1,240 @@
++/*
++ * Derived from amosnier/sha-2 and dedicated to the public domain.
++ * https://github.com/amosnier/sha-2
++ */
++#include "sha_256.h"
++
++#define TOTAL_LEN_LEN 8
++
++/* Original code by amosnier. Tweaked for extra performance */
++/* https://github.com/amosnier/sha-2 */
++
++/*
++ * Comments from pseudo-code at https://en.wikipedia.org/wiki/SHA-2 are reproduced here.
++ * When useful for clarification, portions of the pseudo-code are reproduced here too.
++ */
++
++/*
++ * @brief Rotate a 32-bit value by a number of bits to the right.
++ * @param value The value to be rotated.
++ * @param count The number of bits to rotate by.
++ * @return The rotated value.
++ */
++static inline uint32_t right_rot(uint32_t value, unsigned int count)
++{
++	/*
++	 * Defined behaviour in standard C for all count where 0 < count < 32, which is what we need here.
++	 */
++	return value >> count | value << (32 - count);
++}
++
++static const uint32_t _sha256_k[] = {
++	0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
++	0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
++	0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
++	0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
++	0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
++	0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
++	0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
++	0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
++	0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
++	0xc67178f2 };
++
++/*
++ * @brief Update a hash value under calculation with a new chunk of data.
++ * @param h Pointer to the first hash item, of a total of eight.
++ * @param p Pointer to the chunk data, which has a standard length.
++ *
++ * @note This is the SHA-256 work horse.
++ */
++static inline void consume_chunk(uint32_t *h, const uint8_t *p)
++{
++	unsigned i, j;
++	uint32_t ah[8];
++
++	/* Initialize working variables to current hash value: */
++	for (i = 0; i < 8; i++)
++		ah[i] = h[i];
++
++	/*
++	 * The w-array is really w[64], but since we only need 16 of them at a time, we save stack by
++	 * calculating 16 at a time.
++	 *
++	 * This optimization was not there initially and the rest of the comments about w[64] are kept in their
++	 * initial state.
++	 */
++
++	/*
++	 * create a 64-entry message schedule array w[0..63] of 32-bit words (The initial values in w[0..63]
++	 * don't matter, so many implementations zero them here) copy chunk into first 16 words w[0..15] of the
++	 * message schedule array
++	 */
++	uint32_t w[16];
++	const uint32_t* k = _sha256_k;
++	/* Unrolled i == 0 */
++	for (j = 0; j < 16; j++) {
++		w[j] = (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | (uint32_t)p[3];
++		p += 4;
++		const uint32_t s1 = right_rot(ah[4], 6) ^ right_rot(ah[4], 11) ^ right_rot(ah[4], 25);
++		const uint32_t ch = (ah[4] & ah[5]) ^ (~ah[4] & ah[6]);
++
++		const uint32_t temp1 = ah[7] + s1 + ch + *k + w[j]; k++;
++		const uint32_t s0 = right_rot(ah[0], 2) ^ right_rot(ah[0], 13) ^ right_rot(ah[0], 22);
++		const uint32_t maj = (ah[0] & ah[1]) ^ (ah[0] & ah[2]) ^ (ah[1] & ah[2]);
++		const uint32_t temp2 = s0 + maj;
++
++		ah[7] = ah[6];
++		ah[6] = ah[5];
++		ah[5] = ah[4];
++		ah[4] = ah[3] + temp1;
++		ah[3] = ah[2];
++		ah[2] = ah[1];
++		ah[1] = ah[0];
++		ah[0] = temp1 + temp2;
++	}
++	/* Compression function main loop: */
++	for (i = 1; i < 4; i++) {
++		for (j = 0; j < 16; j++) {
++			uint32_t t = w[(j + 1) & 0xf];
++			const uint32_t s0t = right_rot(t, 7) ^ right_rot(t, 18) ^ (t >> 3);
++			t = w[(j + 14) & 0xf];
++			const uint32_t s1t = right_rot(t, 17) ^ right_rot(t, 19) ^ (t >> 10);
++			w[j] = w[j] + s0t + w[(j + 9) & 0xf] + s1t;
++
++			const uint32_t s1 = right_rot(ah[4], 6) ^ right_rot(ah[4], 11) ^ right_rot(ah[4], 25);
++			const uint32_t ch = (ah[4] & ah[5]) ^ (~ah[4] & ah[6]);
++
++			const uint32_t temp1 = ah[7] + s1 + ch + *k + w[j]; k++;
++			const uint32_t s0 = right_rot(ah[0], 2) ^ right_rot(ah[0], 13) ^ right_rot(ah[0], 22);
++			const uint32_t maj = (ah[0] & ah[1]) ^ (ah[0] & ah[2]) ^ (ah[1] & ah[2]);
++			const uint32_t temp2 = s0 + maj;
++
++			ah[7] = ah[6];
++			ah[6] = ah[5];
++			ah[5] = ah[4];
++			ah[4] = ah[3] + temp1;
++			ah[3] = ah[2];
++			ah[2] = ah[1];
++			ah[1] = ah[0];
++			ah[0] = temp1 + temp2;
++		}
++	}
++
++	/* Add the compressed chunk to the current hash value: */
++	for (i = 0; i < 8; i++)
++		h[i] += ah[i];
++}
++
++/*
++ * Public functions. See header file for documentation.
++ */
++
++void sha_256_init(struct Sha_256 *sha_256, uint8_t hash[SIZE_OF_SHA_256_HASH])
++{
++	sha_256->hash = hash;
++	sha_256->chunk_pos = sha_256->chunk;
++	sha_256->space_left = SIZE_OF_SHA_256_CHUNK;
++	sha_256->total_len = 0;
++	/*
++	 * Initialize hash values (first 32 bits of the fractional parts of the square roots of the first 8 primes
++	 * 2..19):
++	 */
++	sha_256->h[0] = 0x6a09e667;
++	sha_256->h[1] = 0xbb67ae85;
++	sha_256->h[2] = 0x3c6ef372;
++	sha_256->h[3] = 0xa54ff53a;
++	sha_256->h[4] = 0x510e527f;
++	sha_256->h[5] = 0x9b05688c;
++	sha_256->h[6] = 0x1f83d9ab;
++	sha_256->h[7] = 0x5be0cd19;
++}
++
++void sha_256_write(struct Sha_256 *sha_256, const void *data, size_t len)
++{
++	sha_256->total_len += len;
++
++	const uint8_t *p = data;
++
++	while (len > 0) {
++		/*
++		 * If the input chunks have sizes that are multiples of the calculation chunk size, no copies are
++		 * necessary. We operate directly on the input data instead.
++		 */
++		if (sha_256->space_left == SIZE_OF_SHA_256_CHUNK && len >= SIZE_OF_SHA_256_CHUNK) {
++			consume_chunk(sha_256->h, p);
++			len -= SIZE_OF_SHA_256_CHUNK;
++			p += SIZE_OF_SHA_256_CHUNK;
++			continue;
++		}
++		/* General case, no particular optimization. */
++		const size_t consumed_len = len < sha_256->space_left ? len : sha_256->space_left;
++		memcpy(sha_256->chunk_pos, p, consumed_len);
++		sha_256->space_left -= consumed_len;
++		len -= consumed_len;
++		p += consumed_len;
++		if (sha_256->space_left == 0) {
++			consume_chunk(sha_256->h, sha_256->chunk);
++			sha_256->chunk_pos = sha_256->chunk;
++			sha_256->space_left = SIZE_OF_SHA_256_CHUNK;
++		} else {
++			sha_256->chunk_pos += consumed_len;
++		}
++	}
++}
++
++uint8_t *sha_256_close(struct Sha_256 *sha_256)
++{
++	uint8_t *pos = sha_256->chunk_pos;
++	size_t space_left = sha_256->space_left;
++	uint32_t *const h = sha_256->h;
++
++	/*
++	 * The current chunk cannot be full. Otherwise, it would already have be consumed. I.e. there is space left for
++	 * at least one byte. The next step in the calculation is to add a single one-bit to the data.
++	 */
++	*pos++ = 0x80;
++	--space_left;
++
++	/*
++	 * Now, the last step is to add the total data length at the end of the last chunk, and zero padding before
++	 * that. But we do not necessarily have enough space left. If not, we pad the current chunk with zeroes, and add
++	 * an extra chunk at the end.
++	 */
++	if (space_left < TOTAL_LEN_LEN) {
++		memset(pos, 0x00, space_left);
++		consume_chunk(h, sha_256->chunk);
++		pos = sha_256->chunk;
++		space_left = SIZE_OF_SHA_256_CHUNK;
++	}
++	const size_t left = space_left - TOTAL_LEN_LEN;
++	memset(pos, 0x00, left);
++	pos += left;
++	size_t len = sha_256->total_len;
++	pos[7] = (uint8_t)(len << 3);
++	len >>= 5;
++	int i;
++	for (i = 6; i >= 0; --i) {
++		pos[i] = (uint8_t)len;
++		len >>= 8;
++	}
++	consume_chunk(h, sha_256->chunk);
++	/* Produce the final hash value (big-endian): */
++	int j;
++	uint8_t *const hash = sha_256->hash;
++	for (i = 0, j = 0; i < 8; i++) {
++		hash[j++] = (uint8_t)(h[i] >> 24);
++		hash[j++] = (uint8_t)(h[i] >> 16);
++		hash[j++] = (uint8_t)(h[i] >> 8);
++		hash[j++] = (uint8_t)h[i];
++	}
++	return sha_256->hash;
++}
++
++void calc_sha_256(uint8_t hash[SIZE_OF_SHA_256_HASH], const void *input, size_t len)
++{
++	struct Sha_256 sha_256;
++	sha_256_init(&sha_256, hash);
++	sha_256_write(&sha_256, input, len);
++	(void)sha_256_close(&sha_256);
++}
++
+diff --git a/NanaZip.Core/Extensions/ZArchive/src/sha_256.h b/NanaZip.Core/Extensions/ZArchive/src/sha_256.h
+new file mode 100644
+index 00000000..088de7e5
+--- /dev/null
++++ b/NanaZip.Core/Extensions/ZArchive/src/sha_256.h
+@@ -0,0 +1,108 @@
++/*
++ * Derived from amosnier/sha-2 and dedicated to the public domain.
++ * https://github.com/amosnier/sha-2
++ */
++#ifndef SHA_256_H
++#define SHA_256_H
++
++#include <stdint.h>
++#include <string.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/*
++ * @brief Size of the SHA-256 sum. This times eight is 256 bits.
++ */
++#define SIZE_OF_SHA_256_HASH 32
++
++/*
++ * @brief Size of the chunks used for the calculations.
++ *
++ * @note This should mostly be ignored by the user, although when using the streaming API, it has an impact for
++ * performance. Add chunks whose size is a multiple of this, and you will avoid a lot of superfluous copying in RAM!
++ */
++#define SIZE_OF_SHA_256_CHUNK 64
++
++/*
++ * @brief The opaque SHA-256 type, that should be instantiated when using the streaming API.
++ *
++ * @note Although the details are exposed here, in order to make instantiation easy, you should refrain from directly
++ * accessing the fields, as they may change in the future.
++ */
++struct Sha_256 {
++	uint8_t *hash;
++	uint8_t chunk[SIZE_OF_SHA_256_CHUNK];
++	uint8_t *chunk_pos;
++	size_t space_left;
++	size_t total_len;
++	uint32_t h[8];
++};
++
++/*
++ * @brief The simple SHA-256 calculation function.
++ * @param hash Hash array, where the result is delivered.
++ * @param input Pointer to the data the hash shall be calculated on.
++ * @param len Length of the input data, in byte.
++ *
++ * @note If all of the data you are calculating the hash value on is available in a contiguous buffer in memory, this is
++ * the function you should use.
++ *
++ * @note If either of the passed pointers is NULL, the results are unpredictable.
++ */
++void calc_sha_256(uint8_t hash[SIZE_OF_SHA_256_HASH], const void *input, size_t len);
++
++/*
++ * @brief Initialize a SHA-256 streaming calculation.
++ * @param sha_256 A pointer to a SHA-256 structure.
++ * @param hash Hash array, where the result will be delivered.
++ *
++ * @note If all of the data you are calculating the hash value on is not available in a contiguous buffer in memory, this is
++ * where you should start. Instantiate a SHA-256 structure, for instance by simply declaring it locally, make your hash
++ * buffer available, and invoke this function. Once a SHA-256 hash has been calculated (see further below) a SHA-256
++ * structure can be initialized again for the next calculation.
++ *
++ * @note If either of the passed pointers is NULL, the results are unpredictable.
++ */
++void sha_256_init(struct Sha_256 *sha_256, uint8_t hash[SIZE_OF_SHA_256_HASH]);
++
++/*
++ * @brief Stream more input data for an on-going SHA-256 calculation.
++ * @param sha_256 A pointer to a previously initialized SHA-256 structure.
++ * @param data Pointer to the data to be added to the calculation.
++ * @param len Length of the data to add, in byte.
++ *
++ * @note This function may be invoked an arbitrary number of times between initialization and closing, but the maximum
++ * data length is limited by the SHA-256 algorithm: the total number of bits (i.e. the total number of bytes times
++ * eight) must be representable by a 64-bit unsigned integer. While that is not a practical limitation, the results are
++ * unpredictable if that limit is exceeded.
++ *
++ * @note This function may be invoked on empty data (zero length), although that obviously will not add any data.
++ *
++ * @note If either of the passed pointers is NULL, the results are unpredictable.
++ */
++void sha_256_write(struct Sha_256 *sha_256, const void *data, size_t len);
++
++/*
++ * @brief Conclude a SHA-256 streaming calculation, making the hash value available.
++ * @param sha_256 A pointer to a previously initialized SHA-256 structure.
++ * @return Pointer to the hash array, where the result is delivered.
++ *
++ * @note After this function has been invoked, the result is available in the hash buffer that initially was provided. A
++ * pointer to the hash value is returned for convenience, but you should feel free to ignore it: it is simply a pointer
++ * to the first byte of your initially provided hash array.
++ *
++ * @note If the passed pointer is NULL, the results are unpredictable.
++ *
++ * @note Invoking this function for a calculation with no data (the writing function has never been invoked, or it only
++ * has been invoked with empty data) is legal. It will calculate the SHA-256 value of the empty string.
++ */
++uint8_t *sha_256_close(struct Sha_256 *sha_256);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
++
+diff --git a/NanaZip.Core/Extensions/ZArchive/src/zarchivereader.cpp b/NanaZip.Core/Extensions/ZArchive/src/zarchivereader.cpp
+new file mode 100644
+index 00000000..4f3a0e81
+--- /dev/null
++++ b/NanaZip.Core/Extensions/ZArchive/src/zarchivereader.cpp
+@@ -0,0 +1,384 @@
++/*
++ * Derived from Exzap/ZArchive, licensed under MIT No Attribution.
++ * https://github.com/Exzap/ZArchive
++ */
++#include "zarchive/zarchivereader.h"
++#include "zarchive/zarchivecommon.h"
++
++#include <fstream>
++
++#include <zstd.h>
++#include <cassert>
++
++static uint64_t _istream_getFileSize(std::istream& stream)
++{
++	stream.seekg(0, std::ios_base::end);
++	return (uint64_t)stream.tellg();
++}
++
++static bool _istream_readBytes(std::istream& stream, uint64_t offset, void* buffer, uint32_t size)
++{
++	stream.seekg(offset, std::ios_base::beg);
++	stream.read((char*)buffer, size);
++	return stream.gcount() == size;
++}
++
++static uint64_t _getValidElementCount(uint64_t size, uint64_t elementSize)
++{
++	if ((size % elementSize) != 0)
++		return 0;
++	return size / elementSize;
++}
++
++ZArchiveReader* ZArchiveReader::OpenFromFile(const std::filesystem::path& path)
++{
++	auto file = std::make_unique<std::ifstream>(path, std::ios_base::in | std::ios_base::binary);
++	if (!file->is_open())
++		return nullptr;
++
++	return ZArchiveReader::OpenFromStream(std::move(file));
++}
++
++ZArchiveReader* ZArchiveReader::OpenFromStream(std::unique_ptr<std::istream>&& stream)
++{
++	if(stream == nullptr)
++		return nullptr;
++
++	uint64_t fileSize = _istream_getFileSize(*stream);
++	if (fileSize <= sizeof(_ZARCHIVE::Footer))
++		return nullptr;
++	// read footer
++	_ZARCHIVE::Footer footer;
++	if (!_istream_readBytes(*stream, fileSize - sizeof(_ZARCHIVE::Footer), &footer, sizeof(_ZARCHIVE::Footer)))
++		return nullptr;
++	_ZARCHIVE::Footer::Deserialize(&footer, &footer);
++	// validate footer
++	if (footer.magic != _ZARCHIVE::Footer::kMagic)
++		return nullptr;
++	if (footer.version != _ZARCHIVE::Footer::kVersion1)
++		return nullptr;
++	if (footer.totalSize != fileSize)
++		return nullptr;
++	if (!footer.sectionCompressedData.IsWithinValidRange(fileSize) ||
++		!footer.sectionOffsetRecords.IsWithinValidRange(fileSize) ||
++		!footer.sectionNames.IsWithinValidRange(fileSize) ||
++		!footer.sectionFileTree.IsWithinValidRange(fileSize) ||
++		!footer.sectionMetaDirectory.IsWithinValidRange(fileSize) ||
++		!footer.sectionMetaData.IsWithinValidRange(fileSize))
++		return nullptr;
++	if (footer.sectionOffsetRecords.size > (uint64_t)0xFFFFFFFF)
++		return nullptr;
++	if (footer.sectionNames.size > (uint64_t)0x7FFFFFFF)
++		return nullptr;
++	if (footer.sectionFileTree.size > (uint64_t)0xFFFFFFFF)
++		return nullptr;
++	// read offset records
++	std::vector<_ZARCHIVE::CompressionOffsetRecord> offsetRecords;
++	offsetRecords.resize(_getValidElementCount(footer.sectionOffsetRecords.size, sizeof(_ZARCHIVE::CompressionOffsetRecord)));
++  if (!_istream_readBytes(*stream, footer.sectionOffsetRecords.offset, offsetRecords.data(), (uint32_t)(offsetRecords.size() * sizeof(_ZARCHIVE::CompressionOffsetRecord))))
++    return nullptr;
++  if (!offsetRecords.empty())
++    _ZARCHIVE::CompressionOffsetRecord::Deserialize(offsetRecords.data(), offsetRecords.size(), offsetRecords.data());
++	// read name table
++	std::vector<uint8_t> nameTable;
++	nameTable.resize(footer.sectionNames.size);
++	if (!_istream_readBytes(*stream, footer.sectionNames.offset, nameTable.data(), (uint32_t)(nameTable.size() * sizeof(uint8_t))))
++		return nullptr;
++	// read file tree
++	std::vector<_ZARCHIVE::FileDirectoryEntry> fileTree;
++	fileTree.resize(_getValidElementCount(footer.sectionFileTree.size, sizeof(_ZARCHIVE::FileDirectoryEntry)));
++	if (fileTree.empty() || !_istream_readBytes(*stream, footer.sectionFileTree.offset, fileTree.data(), (uint32_t)(fileTree.size() * sizeof(_ZARCHIVE::FileDirectoryEntry))))
++		return nullptr;
++	_ZARCHIVE::FileDirectoryEntry::Deserialize(fileTree.data(), fileTree.size(), fileTree.data());
++	// verify file tree
++	if (fileTree[0].IsFile())
++		return nullptr; // first entry must be root directory
++	auto rootName = GetName(nameTable, fileTree[0].GetNameOffset());
++	if (!rootName.empty())
++		return nullptr; // root node must not have a name
++	// read meta data
++	// todo
++
++	ZArchiveReader* cfs = new ZArchiveReader(std::move(stream), std::move(offsetRecords), std::move(nameTable), std::move(fileTree), footer.sectionCompressedData.offset, footer.sectionCompressedData.size);
++	return cfs;
++}
++
++ZArchiveReader::ZArchiveReader(std::unique_ptr<std::istream>&& stream, std::vector<_ZARCHIVE::CompressionOffsetRecord>&& offsetRecords, std::vector<uint8_t>&& nameTable, std::vector<_ZARCHIVE::FileDirectoryEntry>&& fileTree, uint64_t compressedDataOffset, uint64_t compressedDataSize) :
++	m_stream(std::move(stream)), m_offsetRecords(std::move(offsetRecords)), m_nameTable(std::move(nameTable)), m_fileTree(std::move(fileTree)),
++	m_compressedDataOffset(compressedDataOffset), m_compressedDataSize(compressedDataSize)
++{
++	m_blockCount = (uint64_t)m_offsetRecords.size() * _ZARCHIVE::ENTRIES_PER_OFFSETRECORD;
++	m_blockDecompressionBuffer.resize(_ZARCHIVE::COMPRESSED_BLOCK_SIZE);
++	// init cache
++	uint64_t cacheSize = 1024 * 1024 * 4; // 4MiB
++	if ((cacheSize % _ZARCHIVE::COMPRESSED_BLOCK_SIZE) != 0)
++		cacheSize += (_ZARCHIVE::COMPRESSED_BLOCK_SIZE - (cacheSize % _ZARCHIVE::COMPRESSED_BLOCK_SIZE));
++	m_cacheDataBuffer.resize(cacheSize);
++	// create cache blocks and init LRU chain
++	m_cacheBlocks.resize(cacheSize / _ZARCHIVE::COMPRESSED_BLOCK_SIZE);
++	m_lruChainFirst = m_cacheBlocks.data() + 0;
++	m_lruChainLast = m_cacheBlocks.data() + m_cacheBlocks.size() - 1;
++	CacheBlock* prevBlock = nullptr;
++	for (size_t i = 0; i < m_cacheBlocks.size(); i++)
++	{
++		m_cacheBlocks[i].blockIndex = 0xFFFFFFFFFFFFFFFF;
++		m_cacheBlocks[i].data = m_cacheDataBuffer.data() + i * _ZARCHIVE::COMPRESSED_BLOCK_SIZE;
++		m_cacheBlocks[i].prev = prevBlock;
++		m_cacheBlocks[i].next = m_cacheBlocks.data() + i + 1;
++		prevBlock = m_cacheBlocks.data() + i;
++	}
++	m_cacheBlocks.back().next = nullptr;
++}
++
++ZArchiveReader::~ZArchiveReader()
++{
++
++}
++
++ZArchiveNodeHandle ZArchiveReader::LookUp(std::string_view path, bool allowFile, bool allowDirectory)
++{
++	std::string_view pathParser = path;
++	uint32_t currentNode = 0;
++	while (true)
++	{
++		std::string_view pathNodeName;
++		if (!_ZARCHIVE::GetNextPathNode(pathParser, pathNodeName))
++			return (ZArchiveNodeHandle)currentNode; // end of path reached
++		_ZARCHIVE::FileDirectoryEntry& entry = m_fileTree.at(currentNode);
++		if (entry.IsFile())
++			return ZARCHIVE_INVALID_NODE; // trying to iterate a file
++		// linear scan
++		// todo - we could accelerate this if we use binary search
++		uint32_t currentIndex = entry.directoryRecord.nodeStartIndex;
++		uint32_t endIndex = entry.directoryRecord.nodeStartIndex + entry.directoryRecord.count;
++		_ZARCHIVE::FileDirectoryEntry* match = nullptr;
++		while (currentIndex < endIndex)
++		{
++			_ZARCHIVE::FileDirectoryEntry& it = m_fileTree.at(currentIndex);
++			std::string_view itName = GetName(m_nameTable, it.GetNameOffset());
++			if (_ZARCHIVE::CompareNodeNameBool(pathNodeName, itName))
++			{
++				match = &it;
++				break;
++			}
++			currentIndex++;
++			continue;
++		}
++		if (!match)
++			return ZARCHIVE_INVALID_NODE; // path not found
++		currentNode = (uint32_t)(match - m_fileTree.data());
++	}
++	return ZARCHIVE_INVALID_NODE;
++}
++
++bool ZArchiveReader::IsDirectory(ZArchiveNodeHandle nodeHandle) const
++{
++	if (nodeHandle >= m_fileTree.size())
++		return false;
++	return !m_fileTree[nodeHandle].IsFile();
++}
++
++bool ZArchiveReader::IsFile(ZArchiveNodeHandle nodeHandle) const
++{
++	if (nodeHandle >= m_fileTree.size())
++		return false;
++	return m_fileTree[nodeHandle].IsFile();
++}
++
++uint32_t ZArchiveReader::GetDirEntryCount(ZArchiveNodeHandle nodeHandle) const
++{
++	if (nodeHandle >= m_fileTree.size())
++		return 0;
++	auto& entry = m_fileTree.at(nodeHandle);
++	if (entry.IsFile())
++		return 0;
++	return entry.directoryRecord.count;
++}
++
++bool ZArchiveReader::GetDirEntry(ZArchiveNodeHandle nodeHandle, uint32_t index, DirEntry& dirEntry) const
++{
++	if (nodeHandle >= m_fileTree.size())
++		return false;
++	auto& dir = m_fileTree.at(nodeHandle);
++	if (dir.IsFile())
++		return false;
++	if (index >= dir.directoryRecord.count)
++		return false;
++	auto& it = m_fileTree.at(dir.directoryRecord.nodeStartIndex + index);
++	dirEntry.isFile = it.IsFile();
++	dirEntry.isDirectory = !dirEntry.isFile;
++	if (dirEntry.isFile)
++		dirEntry.size = it.GetFileSize();
++	else
++		dirEntry.size = 0;
++	dirEntry.name = GetName(m_nameTable, it.GetNameOffset());
++	if (dirEntry.name.empty())
++		return false; // bad name
++	return true;
++}
++
++uint64_t ZArchiveReader::GetFileSize(ZArchiveNodeHandle nodeHandle)
++{
++	if (nodeHandle >= m_fileTree.size())
++		return 0;
++	auto& file = m_fileTree.at(nodeHandle);
++	if (!file.IsFile())
++		return 0;
++	return file.GetFileSize();
++}
++
++uint64_t ZArchiveReader::ReadFromFile(ZArchiveNodeHandle nodeHandle, uint64_t offset, uint64_t length, void* buffer)
++{
++	if (nodeHandle >= m_fileTree.size())
++		return 0;
++	std::unique_lock<std::mutex> _lock(m_accessMutex);
++	auto& file = m_fileTree.at(nodeHandle);
++	if (!file.IsFile())
++		return 0;
++	uint64_t fileOffset = file.GetFileOffset();
++	uint64_t fileSize = file.GetFileSize();
++	if (offset >= fileSize)
++		return 0;
++	uint64_t bytesToRead = std::min(length, (fileSize - offset));
++
++	uint64_t rawReadOffset = fileOffset + offset;
++	uint64_t remainingBytes = bytesToRead;
++	uint8_t* bufferU8 = (uint8_t*)buffer;
++	while (remainingBytes > 0)
++	{
++		uint64_t blockIdx = rawReadOffset / _ZARCHIVE::COMPRESSED_BLOCK_SIZE;
++		uint32_t blockOffset = (uint32_t)(rawReadOffset % _ZARCHIVE::COMPRESSED_BLOCK_SIZE);
++		uint32_t stepSize = std::min<uint32_t>(remainingBytes, _ZARCHIVE::COMPRESSED_BLOCK_SIZE - blockOffset);
++		CacheBlock* block = GetCachedBlock(blockIdx);
++		if (!block)
++			return 0;
++		std::memcpy(bufferU8, block->data + blockOffset, stepSize);
++		rawReadOffset += stepSize;
++		remainingBytes -= stepSize;
++		bufferU8 += stepSize;
++	}
++	return bytesToRead;
++}
++
++ZArchiveReader::CacheBlock* ZArchiveReader::GetCachedBlock(uint64_t blockIndex)
++{
++	auto it = m_blockLookup.find(blockIndex);
++	if (it != m_blockLookup.end())
++	{
++		MarkBlockAsMRU(it->second);
++		return it->second;
++	}
++	if (blockIndex >= m_blockCount)
++		return nullptr;
++	// not in cache
++	CacheBlock* newBlock = RecycleLRUBlock(blockIndex);
++	if (!LoadBlock(newBlock))
++	{
++		UnregisterBlock(newBlock);
++		return nullptr;
++	}
++	return newBlock;
++}
++
++ZArchiveReader::CacheBlock* ZArchiveReader::RecycleLRUBlock(uint64_t newBlockIndex)
++{
++	CacheBlock* recycledBlock = m_lruChainFirst;
++	UnregisterBlock(recycledBlock);
++	RegisterBlock(recycledBlock, newBlockIndex);
++	MarkBlockAsMRU(recycledBlock);
++	return recycledBlock;
++}
++
++void ZArchiveReader::MarkBlockAsMRU(ZArchiveReader::CacheBlock* block)
++{
++	if (!block->next)
++		return; // already at the end of the list (MRU)
++	// remove from linked list
++	if (!block->prev)
++	{
++		m_lruChainFirst = block->next;
++		block->next->prev = nullptr;
++	}
++	else if (!block->next)
++	{
++		m_lruChainLast->next = block;
++		m_lruChainLast = block;
++	}
++	else
++	{
++		block->prev->next = block->next;
++		block->next->prev = block->prev;
++	}
++	// attach at the end
++	block->prev = m_lruChainLast;
++	block->next = nullptr;
++	m_lruChainLast->next = block;
++	m_lruChainLast = block;
++}
++
++void ZArchiveReader::RegisterBlock(CacheBlock* block, uint64_t blockIndex)
++{
++	block->blockIndex = blockIndex;
++	m_blockLookup.emplace(blockIndex, block);
++}
++
++void ZArchiveReader::UnregisterBlock(CacheBlock* block)
++{
++	if (block->blockIndex != 0xFFFFFFFFFFFFFFFF)
++		m_blockLookup.erase(block->blockIndex);
++	block->blockIndex = 0xFFFFFFFFFFFFFFFF;
++}
++
++bool ZArchiveReader::LoadBlock(CacheBlock* block)
++{
++	uint32_t recordIndex = (uint32_t)(block->blockIndex / _ZARCHIVE::ENTRIES_PER_OFFSETRECORD);
++	uint32_t recordSubIndex = (uint32_t)(block->blockIndex % _ZARCHIVE::ENTRIES_PER_OFFSETRECORD);
++	if (recordIndex >= m_offsetRecords.size())
++		return false;
++	// determine offset and size of compressed block
++	auto& record = m_offsetRecords[recordIndex];
++	uint64_t offset = record.baseOffset;
++	for (uint32_t i = 0; i < recordSubIndex; i++)
++	{
++		offset += (uint64_t)record.size[i];
++		offset++;
++	}
++	uint32_t compressedSize = (uint32_t)record.size[recordSubIndex] + 1;
++	// load file data
++	if ((offset + compressedSize) > m_compressedDataSize)
++		return false;
++	offset += m_compressedDataOffset;
++	if (compressedSize == _ZARCHIVE::COMPRESSED_BLOCK_SIZE)
++	{
++		// uncompressed block, read directly into cached block
++		return _istream_readBytes(*m_stream, offset, block->data, compressedSize);
++	}
++	if (!_istream_readBytes(*m_stream, offset, m_blockDecompressionBuffer.data(), compressedSize))
++		return false;
++	// decompress
++	size_t outputSize = ZSTD_decompress(block->data, _ZARCHIVE::COMPRESSED_BLOCK_SIZE, m_blockDecompressionBuffer.data(), compressedSize);
++	return outputSize == _ZARCHIVE::COMPRESSED_BLOCK_SIZE;
++}
++
++// returns empty view on failure
++std::string_view ZArchiveReader::GetName(const std::vector<uint8_t>& nameTable, uint32_t nameOffset)
++{
++	if (nameOffset == 0x7FFFFFFF || nameOffset >= nameTable.size())
++		return "";
++	// parse header
++	uint16_t nameLength = nameTable[nameOffset] & 0x7F;
++	if (nameTable[nameOffset] & 0x80)
++	{
++		// extended 2-byte length
++		if (nameOffset + 1 >= nameTable.size())
++			return "";
++		nameLength |= ((uint16_t)nameTable[nameOffset + 1] << 7);
++		nameOffset += 2;
++	}
++	else
++		nameOffset++;
++	// nameOffset can never exceed 0x7FFFFFFF so we don't have to worry about an overflow here
++	if ((nameOffset + (uint32_t)nameLength) > nameTable.size())
++		return "";
++	return std::basic_string_view<char>((char*)nameTable.data() + nameOffset, nameLength);
++}
+diff --git a/NanaZip.Core/Extensions/ZArchive/src/zarchivewriter.cpp b/NanaZip.Core/Extensions/ZArchive/src/zarchivewriter.cpp
+new file mode 100644
+index 00000000..4bb274c3
+--- /dev/null
++++ b/NanaZip.Core/Extensions/ZArchive/src/zarchivewriter.cpp
+@@ -0,0 +1,365 @@
++/*
++ * Derived from Exzap/ZArchive, licensed under MIT No Attribution.
++ * https://github.com/Exzap/ZArchive
++ */
++#include "zarchive/zarchivewriter.h"
++#include "zarchive/zarchivecommon.h"
++
++#include <string>
++#include <string_view>
++#include <queue>
++
++#include <zstd.h>
++
++#include "sha_256.h"
++
++#include <cassert>
++#include <cstdlib>
++#include <algorithm>
++
++ZArchiveWriter::ZArchiveWriter(CB_NewOutputFile cbNewOutputFile, CB_WriteOutputData cbWriteOutputData, void* ctx) : m_cbCtx(ctx), m_cbNewOutputFile(cbNewOutputFile), m_cbWriteOutputData(cbWriteOutputData)
++{
++	cbNewOutputFile(-1, ctx);
++	m_mainShaCtx = (struct Sha_256*)malloc(sizeof(struct Sha_256));
++	sha_256_init(m_mainShaCtx, m_integritySha);
++};
++
++ZArchiveWriter::~ZArchiveWriter()
++{
++	free(m_mainShaCtx);
++}
++
++ZArchiveWriter::PathNode* ZArchiveWriter::GetNodeByPath(ZArchiveWriter::PathNode* root, std::string_view path)
++{
++	PathNode* currentNode = &m_rootNode;
++
++	std::string_view pathParser = path;
++	while (true)
++	{
++		std::string_view nodeName;
++		if (!_ZARCHIVE::GetNextPathNode(pathParser, nodeName))
++			break;
++		PathNode* nextSubnode = FindSubnodeByName(currentNode, nodeName);
++		if (!nextSubnode || (nextSubnode && nextSubnode->isFile))
++			return nullptr;
++		currentNode = nextSubnode;
++	}
++	return currentNode;
++}
++
++ZArchiveWriter::PathNode* ZArchiveWriter::FindSubnodeByName(ZArchiveWriter::PathNode* parent, std::string_view nodeName)
++{
++	for (auto& it : parent->subnodes)
++	{
++		std::string_view itName = m_nodeNames[it->nameIndex];
++		if (_ZARCHIVE::CompareNodeNameBool(itName, nodeName))
++			return it;
++	}
++	return nullptr;
++}
++
++bool ZArchiveWriter::StartNewFile(const char* path)
++{
++	if (m_hasError)
++		return false;
++	m_currentFileNode = nullptr;
++	std::string_view pathParser = path;
++	std::string_view filename;
++	_ZARCHIVE::SplitFilenameFromPath(pathParser, filename);
++	PathNode* dir = GetNodeByPath(&m_rootNode, pathParser);
++	if (!dir)
++		return false;
++	if (FindSubnodeByName(dir, filename))
++		return false;
++	// add new entry and make it the currently active file for append operations
++	PathNode*& r = dir->subnodes.emplace_back(new PathNode(true, CreateNameEntry(filename)));
++	m_currentFileNode = r;
++	r->fileOffset = m_currentInputOffset;
++	return true;
++}
++
++bool ZArchiveWriter::MakeDir(const char* path, bool recursive)
++{
++	if (m_hasError)
++		return false;
++	std::string_view pathParser = path;
++	while (!pathParser.empty() && (pathParser.back() == '/' || pathParser.back() == '\\'))
++		pathParser.remove_suffix(1);
++	if (!recursive)
++	{
++		std::string_view dirName;
++		_ZARCHIVE::SplitFilenameFromPath(pathParser, dirName);
++		PathNode* dir = GetNodeByPath(&m_rootNode, pathParser);
++		if (!dir)
++			return false;
++		if (FindSubnodeByName(dir, dirName))
++			return false;
++		dir->subnodes.emplace_back(new PathNode(false, CreateNameEntry(dirName)));
++	}
++	else
++	{
++		PathNode* currentNode = &m_rootNode;
++		while (true)
++		{
++			std::string_view nodeName;
++			if (!_ZARCHIVE::GetNextPathNode(pathParser, nodeName))
++				break;
++			PathNode* nextSubnode = FindSubnodeByName(currentNode, nodeName);
++			if (nextSubnode && nextSubnode->isFile)
++				return false;
++			if (!nextSubnode)
++			{
++				PathNode*& r = currentNode->subnodes.emplace_back(new PathNode(false, CreateNameEntry(nodeName)));
++				nextSubnode = r;
++			}
++			currentNode = nextSubnode;
++		}
++	}
++	return true;
++}
++
++uint32_t ZArchiveWriter::CreateNameEntry(std::string_view name)
++{
++	auto it = m_nodeNameLookup.find(std::string(name));
++	if (it != m_nodeNameLookup.end())
++		return it->second;
++	uint32_t nameIndex = (uint32_t)m_nodeNames.size();
++	m_nodeNames.emplace_back(name);
++	m_nodeNameLookup.emplace(name, nameIndex);
++	return nameIndex;
++}
++
++void ZArchiveWriter::OutputData(const void* data, size_t length)
++{
++	m_cbWriteOutputData(data, length, m_cbCtx);
++	m_currentCompressedWriteIndex += length;
++	// hash the data
++	if (m_mainShaCtx)
++		sha_256_write(m_mainShaCtx, data, length);
++}
++
++uint64_t ZArchiveWriter::GetCurrentOutputOffset() const
++{
++	return m_currentCompressedWriteIndex;
++}
++
++void ZArchiveWriter::StoreBlock(const uint8_t* uncompressedData)
++{
++	// compress and store
++	uint64_t compressedWriteOffset = GetCurrentOutputOffset();
++	m_compressionBuffer.resize(ZSTD_compressBound(_ZARCHIVE::COMPRESSED_BLOCK_SIZE));
++	size_t outputSize = ZSTD_compress(m_compressionBuffer.data(), m_compressionBuffer.size(), uncompressedData, _ZARCHIVE::COMPRESSED_BLOCK_SIZE, 6);
++	if (ZSTD_isError(outputSize))
++	{
++		m_hasError = true;
++		return;
++	}
++	if (outputSize >= _ZARCHIVE::COMPRESSED_BLOCK_SIZE)
++	{
++		// store block uncompressed if it is equal or larger than the input after compression
++		outputSize = _ZARCHIVE::COMPRESSED_BLOCK_SIZE;
++		OutputData(uncompressedData, _ZARCHIVE::COMPRESSED_BLOCK_SIZE);
++	}
++	else
++	{
++		OutputData(m_compressionBuffer.data(), outputSize);
++	}
++	// add offset translation record
++	if ((m_numWrittenOffsetRecords % _ZARCHIVE::ENTRIES_PER_OFFSETRECORD) == 0)
++		m_compressionOffsetRecord.emplace_back().baseOffset = compressedWriteOffset;
++	m_compressionOffsetRecord.back().size[m_numWrittenOffsetRecords % _ZARCHIVE::ENTRIES_PER_OFFSETRECORD] = (uint16_t)outputSize - 1;
++	m_numWrittenOffsetRecords++;
++}
++
++void ZArchiveWriter::AppendData(const void* data, size_t size)
++{
++	if (m_hasError)
++		return;
++	size_t dataSize = size;
++	const uint8_t* input = (const uint8_t*)data;
++	while (size > 0)
++	{
++		size_t bytesToCopy = _ZARCHIVE::COMPRESSED_BLOCK_SIZE - m_currentWriteBuffer.size();
++		if (bytesToCopy > size)
++			bytesToCopy = size;
++		if (bytesToCopy == _ZARCHIVE::COMPRESSED_BLOCK_SIZE)
++		{
++			// if incoming data is block-aligned we can store it directly without memcpy to temporary buffer
++			StoreBlock(input);
++			input += bytesToCopy;
++			size -= bytesToCopy;
++			continue;
++		}
++		m_currentWriteBuffer.insert(m_currentWriteBuffer.end(), input, input + bytesToCopy);
++		input += bytesToCopy;
++		size -= bytesToCopy;
++		if (m_currentWriteBuffer.size() == _ZARCHIVE::COMPRESSED_BLOCK_SIZE)
++		{
++			StoreBlock(m_currentWriteBuffer.data());
++			m_currentWriteBuffer.clear();
++		}
++	}
++	if (m_currentFileNode)
++		m_currentFileNode->fileSize += dataSize;
++	m_currentInputOffset += dataSize;
++}
++
++void ZArchiveWriter::Finalize()
++{
++	if (m_hasError)
++		return;
++	m_currentFileNode = nullptr; // make sure the padding added below doesn't modify the active file
++	// flush write buffer by padding it to the length of a full block
++	if (!m_currentWriteBuffer.empty())
++	{
++		std::vector<uint8_t> padBuffer;
++		padBuffer.resize(_ZARCHIVE::COMPRESSED_BLOCK_SIZE - m_currentWriteBuffer.size());
++		AppendData(padBuffer.data(), padBuffer.size());
++	}
++	m_footer.sectionCompressedData.offset = 0;
++	m_footer.sectionCompressedData.size = GetCurrentOutputOffset();
++	// pad to 8 byte
++	while ((GetCurrentOutputOffset() % 8) != 0)
++	{
++		uint8_t b = 0;
++		OutputData(&b, sizeof(uint8_t));
++	}
++	WriteOffsetRecords();
++	WriteNameTable();
++	WriteFileTree();
++	WriteMetaData();
++	WriteFooter();
++}
++
++void ZArchiveWriter::WriteOffsetRecords()
++{
++	m_footer.sectionOffsetRecords.offset = GetCurrentOutputOffset();
++	_ZARCHIVE::CompressionOffsetRecord::Serialize(m_compressionOffsetRecord.data(), m_compressionOffsetRecord.size(), m_compressionOffsetRecord.data()); // in-place
++	OutputData(m_compressionOffsetRecord.data(), m_compressionOffsetRecord.size() * sizeof(_ZARCHIVE::CompressionOffsetRecord));
++	m_footer.sectionOffsetRecords.size = GetCurrentOutputOffset() - m_footer.sectionOffsetRecords.offset;
++}
++
++void ZArchiveWriter::WriteNameTable()
++{
++	m_footer.sectionNames.offset = GetCurrentOutputOffset();
++	uint32_t currentNameTableOffset = 0;
++	m_nodeNameOffsets.resize(m_nodeNames.size());
++	for (size_t i = 0; i < m_nodeNames.size(); i++)
++	{
++		m_nodeNameOffsets[i] = currentNameTableOffset;
++		// Each node name is stored with a length prefix byte. The prefix byte's MSB is used to indicate if an extended 2-byte header is used. The lower 7 bits are used to store the lower bits of the name length
++		// If MSB is set, add an extra byte which extends the 7 bit name length field to 15 bit
++		std::string_view name = m_nodeNames[i];
++		if (name.size() > 0x7FFF)
++			name = name.substr(0, 0x7FFF); // cut-off after 2^15-1 characters
++		if (name.size() >= 0x80)
++		{
++			uint8_t header[2];
++			header[0] = (uint8_t)(name.size() & 0x7F) | 0x80;
++			header[1] = (uint8_t)(name.size() >> 7);
++			OutputData(header, 2);
++			currentNameTableOffset += 2;
++		}
++		else
++		{
++			uint8_t header[1];
++			header[0] = (uint8_t)name.size() & 0x7F;
++			OutputData(header, 1);
++			currentNameTableOffset += 1;
++		}
++		OutputData(name.data(), name.size());
++		currentNameTableOffset += (uint32_t)name.size();
++	}
++	m_footer.sectionNames.size = GetCurrentOutputOffset() - m_footer.sectionNames.offset;
++}
++
++void ZArchiveWriter::WriteFileTree()
++{
++	std::queue<PathNode*> nodeQueue;
++	// first pass - assign a node range to all directories
++	nodeQueue.push(&m_rootNode);
++	uint32_t currentIndex = 1; // root node is at index 0
++	while (!nodeQueue.empty())
++	{
++		PathNode* node = nodeQueue.front();
++		nodeQueue.pop();
++		if (node->isFile)
++		{
++			node->nodeStartIndex = (uint32_t)0xFFFFFFFF;
++			continue;
++		}
++		// order entries lexicographically so we can use binary search in the reader
++		std::sort(node->subnodes.begin(), node->subnodes.end(),
++			[&](ZArchiveWriter::PathNode*& a, ZArchiveWriter::PathNode*& b) -> int
++			{
++				return _ZARCHIVE::CompareNodeName(m_nodeNames[a->nameIndex], m_nodeNames[b->nameIndex]) > 0;
++			});
++
++		node->nodeStartIndex = currentIndex;
++		currentIndex += (uint32_t)node->subnodes.size();
++		for (auto& it : node->subnodes)
++			nodeQueue.push(it);
++	}
++	// second pass - serialize to file
++	m_footer.sectionFileTree.offset = GetCurrentOutputOffset();
++	nodeQueue.push(&m_rootNode);
++	while (!nodeQueue.empty())
++	{
++		PathNode* node = nodeQueue.front();
++		nodeQueue.pop();
++
++		_ZARCHIVE::FileDirectoryEntry tmp;
++		if(node == &m_rootNode)
++			tmp.SetTypeAndNameOffset(node->isFile, 0x7FFFFFFF);
++		else
++			tmp.SetTypeAndNameOffset(node->isFile, m_nodeNameOffsets[node->nameIndex]);
++		if (node->isFile)
++		{
++			tmp.SetFileOffset(node->fileOffset);
++			tmp.SetFileSize(node->fileSize);
++		}
++		else
++		{
++			tmp.directoryRecord.count = (uint32_t)node->subnodes.size();
++			tmp.directoryRecord.nodeStartIndex = node->nodeStartIndex;
++			tmp.directoryRecord._reserved = 0;
++		}
++		_ZARCHIVE::FileDirectoryEntry::Serialize(&tmp, 1, &tmp);
++		OutputData(&tmp, sizeof(_ZARCHIVE::FileDirectoryEntry));
++		for (auto& it : node->subnodes)
++			nodeQueue.push(it);
++	}
++	m_footer.sectionFileTree.size = GetCurrentOutputOffset() - m_footer.sectionFileTree.offset;
++}
++
++void ZArchiveWriter::WriteMetaData()
++{
++	// todo
++	m_footer.sectionMetaDirectory.offset = GetCurrentOutputOffset();
++	m_footer.sectionMetaDirectory.size = 0;
++	m_footer.sectionMetaData.offset = GetCurrentOutputOffset();
++	m_footer.sectionMetaData.size = 0;
++}
++
++void ZArchiveWriter::WriteFooter()
++{
++	m_footer.magic = _ZARCHIVE::Footer::kMagic;
++	m_footer.version = _ZARCHIVE::Footer::kVersion1;
++	m_footer.totalSize = GetCurrentOutputOffset() + sizeof(_ZARCHIVE::Footer);
++
++	_ZARCHIVE::Footer tmp;
++
++	// serialize and hash the footer with all hash bytes set to zero
++	memset(m_footer.integrityHash, 0, 32);
++	_ZARCHIVE::Footer::Serialize(&m_footer, &tmp);
++	sha_256_write(m_mainShaCtx, &tmp, sizeof(_ZARCHIVE::Footer));
++	sha_256_close(m_mainShaCtx);
++	free(m_mainShaCtx);
++	m_mainShaCtx = nullptr;
++
++	// set hash and write footer
++	memcpy(m_footer.integrityHash, m_integritySha, 32);
++	_ZARCHIVE::Footer::Serialize(&m_footer, &tmp);
++	OutputData(&tmp, sizeof(_ZARCHIVE::Footer));
++}
++
+diff --git a/NanaZip.Core/NanaZip.Core.vcxproj b/NanaZip.Core/NanaZip.Core.vcxproj
+index 704d0de9..95cb2b7e 100644
+--- a/NanaZip.Core/NanaZip.Core.vcxproj
++++ b/NanaZip.Core/NanaZip.Core.vcxproj
+@@ -23,6 +23,9 @@
+   <Import Project="..\K7Base\K7Base.props" />
+   <Import Project="..\NanaZip.Codecs\NanaZip.Codecs.props" />
+   <Import Project="..\NanaZip.ZS.Codecs\NanaZip.ZS.Codecs.props" />
++  <PropertyGroup>
++    <IncludePath>$(MSBuildThisFileDirectory)Extensions\ZArchive\include\;$(IncludePath)</IncludePath>
++  </PropertyGroup>
+   <ItemDefinitionGroup>
+     <ClCompile>
+       <PreprocessorDefinitions>Z7_EXTERNAL_CODECS;NSIS_SCRIPT;ZSTD_MULTITHREAD;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+@@ -60,6 +63,10 @@
+     <ClCompile Include="Extensions\ZSCodecs\ZstdEncoder.cpp" />
+     <ClCompile Include="Extensions\ZSCodecs\ZstdHandler.cpp" />
+     <ClCompile Include="Extensions\ZSCodecs\ZstdRegister.cpp" />
++    <ClCompile Include="Extensions\ZArchive\src\sha_256.c" />
++    <ClCompile Include="Extensions\ZArchive\src\zarchivereader.cpp" />
++    <ClCompile Include="Extensions\ZArchive\src\zarchivewriter.cpp" />
++    <ClCompile Include="Extensions\ZArchive\ZArchiveHandler.cpp" />
+     <ClCompile Include="SevenZip\CPP\7zip\Archive\7z\7zDecode.cpp" />
+     <ClCompile Include="SevenZip\CPP\7zip\Archive\7z\7zEncode.cpp" />
+     <ClCompile Include="SevenZip\CPP\7zip\Archive\7z\7zExtract.cpp" />
+@@ -327,6 +334,10 @@
+   <ItemGroup>
+     <ClInclude Include="Extensions\ZSCodecs\ZstdDecoder.h" />
+     <ClInclude Include="Extensions\ZSCodecs\ZstdEncoder.hpp" />
++    <ClInclude Include="Extensions\ZArchive\include\zarchive\zarchivecommon.h" />
++    <ClInclude Include="Extensions\ZArchive\include\zarchive\zarchivereader.h" />
++    <ClInclude Include="Extensions\ZArchive\include\zarchive\zarchivewriter.h" />
++    <ClInclude Include="Extensions\ZArchive\src\sha_256.h" />
+     <ClInclude Include="SevenZip\CPP\7zip\Archive\7z\7zCompressionMode.h" />
+     <ClInclude Include="SevenZip\CPP\7zip\Archive\7z\7zDecode.h" />
+     <ClInclude Include="SevenZip\CPP\7zip\Archive\7z\7zEncode.h" />
+diff --git a/NanaZip.Core/NanaZip.Core.vcxproj.filters b/NanaZip.Core/NanaZip.Core.vcxproj.filters
+index 487a0fdd..37fcf92a 100644
+--- a/NanaZip.Core/NanaZip.Core.vcxproj.filters
++++ b/NanaZip.Core/NanaZip.Core.vcxproj.filters
+@@ -76,6 +76,9 @@
+     <Filter Include="Extensions\ZSCodecs">
+       <UniqueIdentifier>{c1700c83-d324-448c-99e2-b2cb2b51d3ad}</UniqueIdentifier>
+     </Filter>
++    <Filter Include="Extensions\ZArchive">
++      <UniqueIdentifier>{3e3cbacb-9a11-4dce-8988-f168e0a9821a}</UniqueIdentifier>
++    </Filter>
+   </ItemGroup>
+   <ItemGroup>
+     <None Include="SevenZip\ASM\x86\7zAsm.asm">
+@@ -935,6 +938,18 @@
+     <ClCompile Include="SevenZip\CPP\Common\Sha1Reg.cpp">
+       <Filter>SevenZip\CPP\Common</Filter>
+     </ClCompile>
++    <ClCompile Include="Extensions\ZArchive\src\sha_256.c">
++      <Filter>Extensions\ZArchive</Filter>
++    </ClCompile>
++    <ClCompile Include="Extensions\ZArchive\src\zarchivereader.cpp">
++      <Filter>Extensions\ZArchive</Filter>
++    </ClCompile>
++    <ClCompile Include="Extensions\ZArchive\src\zarchivewriter.cpp">
++      <Filter>Extensions\ZArchive</Filter>
++    </ClCompile>
++    <ClCompile Include="Extensions\ZArchive\ZArchiveHandler.cpp">
++      <Filter>Extensions\ZArchive</Filter>
++    </ClCompile>
+   </ItemGroup>
+   <ItemGroup>
+     <ClInclude Include="SevenZip\C\7zCrc.h">
+@@ -1681,6 +1696,18 @@
+     <ClInclude Include="SevenZip\C\Sha3.h">
+       <Filter>SevenZip\C</Filter>
+     </ClInclude>
++    <ClInclude Include="Extensions\ZArchive\include\zarchive\zarchivecommon.h">
++      <Filter>Extensions\ZArchive</Filter>
++    </ClInclude>
++    <ClInclude Include="Extensions\ZArchive\include\zarchive\zarchivereader.h">
++      <Filter>Extensions\ZArchive</Filter>
++    </ClInclude>
++    <ClInclude Include="Extensions\ZArchive\include\zarchive\zarchivewriter.h">
++      <Filter>Extensions\ZArchive</Filter>
++    </ClInclude>
++    <ClInclude Include="Extensions\ZArchive\src\sha_256.h">
++      <Filter>Extensions\ZArchive</Filter>
++    </ClInclude>
+   </ItemGroup>
+   <ItemGroup>
+     <Text Include="SevenZip\CPP\7zip\Guid.txt">
+-- 
+2.54.0.windows.1
+

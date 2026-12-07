@@ -1,0 +1,504 @@
+From 7e3c31d319e495787b52be3a005788d37a77ecde Mon Sep 17 00:00:00 2001
+From: cuesta4 <49216888+cuesta4@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 15:49:29 -0300
+Subject: [PATCH 2/3] Integrate ZArchive into context menus, compression dialog
+ and package
+
+Expose .zar and .wua file associations in Package.appxmanifest and the
+localized resources, add ZArchive handling to the Classic and Modern
+context menus and to the compression dialog (fixed level, Normal label),
+and adjust the build helper flag used by local incremental builds.
+---
+ NanaZip.Modern/NanaZip.Modern.props           |  4 +-
+ .../CPP/7zip/UI/Explorer/ContextMenu.cpp      | 29 ++++++++++++++-
+ .../CPP/7zip/UI/Explorer/ContextMenu.h        |  3 ++
+ .../CPP/7zip/UI/Explorer/ContextMenuFlags.h   |  3 ++
+ .../SevenZip/CPP/7zip/UI/Explorer/resource.h  |  3 ++
+ .../CPP/7zip/UI/Explorer/resource2.rc         |  3 ++
+ .../CPP/7zip/UI/FileManager/MenuPage.cpp      |  7 ++++
+ NanaZip.UI.Modern/NanaZip.ShellExtension.cpp  | 37 +++++++++++++++++--
+ .../CPP/7zip/UI/Explorer/ContextMenu.cpp      | 29 ++++++++++++++-
+ .../CPP/7zip/UI/Explorer/ContextMenu.h        |  3 ++
+ .../CPP/7zip/UI/Explorer/ContextMenuFlags.h   |  3 ++
+ .../SevenZip/CPP/7zip/UI/Explorer/resource.h  |  3 ++
+ .../CPP/7zip/UI/Explorer/resource2.rc         |  3 ++
+ .../CPP/7zip/UI/FileManager/MenuPage.cpp      |  7 ++++
+ .../CPP/7zip/UI/GUI/CompressDialog.cpp        | 15 +++++++-
+ NanaZipPackage/Package.appxmanifest           |  2 +
+ NanaZipPackage/Strings/en/Legacy.resw         |  3 ++
+ NanaZipPackage/Strings/pt-br/Legacy.resw      |  3 ++
+ 18 files changed, 152 insertions(+), 8 deletions(-)
+
+diff --git a/NanaZip.Modern/NanaZip.Modern.props b/NanaZip.Modern/NanaZip.Modern.props
+index 4c1fdfcd..a0d33fff 100644
+--- a/NanaZip.Modern/NanaZip.Modern.props
++++ b/NanaZip.Modern/NanaZip.Modern.props
+@@ -17,9 +17,9 @@
+       <ClCompile Include="$(MSBuildThisFileDirectory)NanaZip.Modern.Wrapper.cpp" />
+     </ItemGroup>
+   </Target>
+-  <ItemGroup>
++  <ItemGroup Condition="'$(NanaZipModernBuildProjectReference)' != 'false'">
+     <ProjectReference Include="$(MSBuildThisFileDirectory)NanaZip.Modern.vcxproj">
+       <Project>{1AB11057-1F48-44D2-A913-C945BFC1AA93}</Project>
+     </ProjectReference>
+   </ItemGroup>
+-</Project>
+\ No newline at end of file
++</Project>
+diff --git a/NanaZip.UI.Classic/SevenZip/CPP/7zip/UI/Explorer/ContextMenu.cpp b/NanaZip.UI.Classic/SevenZip/CPP/7zip/UI/Explorer/ContextMenu.cpp
+index ea1b5015..3800ca19 100644
+--- a/NanaZip.UI.Classic/SevenZip/CPP/7zip/UI/Explorer/ContextMenu.cpp
++++ b/NanaZip.UI.Classic/SevenZip/CPP/7zip/UI/Explorer/ContextMenu.cpp
+@@ -224,7 +224,10 @@ static const CContextMenuCommand g_Commands[] =
+   CMD_REC( kCompressTo7z,       "CompressTo7z",       IDS_CONTEXT_COMPRESS_TO),
+   CMD_REC( kCompressTo7zEmail,  "CompressTo7zEmail",  IDS_CONTEXT_COMPRESS_TO_EMAIL),
+   CMD_REC( kCompressToZip,      "CompressToZip",      IDS_CONTEXT_COMPRESS_TO),
+-  CMD_REC( kCompressToZipEmail, "CompressToZipEmail", IDS_CONTEXT_COMPRESS_TO_EMAIL)
++  CMD_REC( kCompressToZipEmail, "CompressToZipEmail", IDS_CONTEXT_COMPRESS_TO_EMAIL),
++  // **************** NanaZip Modification Start ****************
++  CMD_REC( kCompressToZar,      "CompressToZar",      IDS_CONTEXT_COMPRESS_TO_ZAR)
++  // **************** NanaZip Modification End ****************
+ };
+ 
+ 
+@@ -784,6 +787,10 @@ STDMETHODIMP CZipContextMenu::QueryContextMenu(HMENU hMenu, UINT indexMenu,
+     arcName7z += ".7z";
+     UString arcNameZip = arcName;
+     arcNameZip += ".zip";
++    // **************** NanaZip Modification Start ****************
++    UString arcNameZar = arcName;
++    arcNameZar += ".zar";
++    // **************** NanaZip Modification End ****************
+ 
+     // Compress
+     if ((contextMenuFlags & NContextMenuFlags::kCompress) != 0)
+@@ -874,6 +881,23 @@ STDMETHODIMP CZipContextMenu::QueryContextMenu(HMENU hMenu, UINT indexMenu,
+       MyInsertMenu(popupMenu, subIndex++, currentCommandID++, s, bitmap);
+     }
+     #endif
++
++    // **************** NanaZip Modification Start ****************
++    // CompressToZar
++    if (contextMenuFlags & NContextMenuFlags::kCompressToZar &&
++        !arcNameZar.IsEqualTo_NoCase(fs2us(fi0.Name)))
++    {
++      CCommandMapItem cmi;
++      if (_dropMode)
++        cmi.Folder = _dropPath;
++      else
++        cmi.Folder = fs2us(folderPrefix);
++      cmi.ArcName = arcNameZar;
++      cmi.ArcType = "zarchive";
++      AddCommand(kCompressToZar, mainString, cmi);
++      MyInsertMenu(popupMenu, subIndex++, currentCommandID++, mainString, bitmap);
++    }
++    // **************** NanaZip Modification End ****************
+   }
+ 
+ 
+@@ -1217,6 +1241,9 @@ HRESULT CZipContextMenu::InvokeCommandCommon(const CCommandMapItem &cmi)
+       case kCompressTo7zEmail:
+       case kCompressToZip:
+       case kCompressToZipEmail:
++      // **************** NanaZip Modification Start ****************
++      case kCompressToZar:
++      // **************** NanaZip Modification End ****************
+       {
+         const bool email =
+             (cmdID == kCompressEmail) ||
+diff --git a/NanaZip.UI.Classic/SevenZip/CPP/7zip/UI/Explorer/ContextMenu.h b/NanaZip.UI.Classic/SevenZip/CPP/7zip/UI/Explorer/ContextMenu.h
+index 525e735f..6f7534c1 100644
+--- a/NanaZip.UI.Classic/SevenZip/CPP/7zip/UI/Explorer/ContextMenu.h
++++ b/NanaZip.UI.Classic/SevenZip/CPP/7zip/UI/Explorer/ContextMenu.h
+@@ -49,6 +49,9 @@ public:
+     kCompressTo7zEmail,
+     kCompressToZip,
+     kCompressToZipEmail,
++    // **************** NanaZip Modification Start ****************
++    kCompressToZar,
++    // **************** NanaZip Modification End ****************
+     kHash_CRC32,
+     kHash_CRC64,
+     kHash_SHA1,
+diff --git a/NanaZip.UI.Classic/SevenZip/CPP/7zip/UI/Explorer/ContextMenuFlags.h b/NanaZip.UI.Classic/SevenZip/CPP/7zip/UI/Explorer/ContextMenuFlags.h
+index 1786b836..38a955a8 100644
+--- a/NanaZip.UI.Classic/SevenZip/CPP/7zip/UI/Explorer/ContextMenuFlags.h
++++ b/NanaZip.UI.Classic/SevenZip/CPP/7zip/UI/Explorer/ContextMenuFlags.h
+@@ -22,6 +22,9 @@ namespace NContextMenuFlags
+   const UInt32 kCompressTo7zEmail = 1 << 11;
+   const UInt32 kCompressToZip = 1 << 12;
+   const UInt32 kCompressToZipEmail = 1 << 13;
++  // **************** NanaZip Modification Start ****************
++  const UInt32 kCompressToZar = 1 << 14;
++  // **************** NanaZip Modification End ****************
+ 
+   const UInt32 kCRC_Cascaded = (UInt32)1 << 30;
+   const UInt32 kCRC = (UInt32)1 << 31;
+diff --git a/NanaZip.UI.Classic/SevenZip/CPP/7zip/UI/Explorer/resource.h b/NanaZip.UI.Classic/SevenZip/CPP/7zip/UI/Explorer/resource.h
+index 2fdf9e8a..d30afab8 100644
+--- a/NanaZip.UI.Classic/SevenZip/CPP/7zip/UI/Explorer/resource.h
++++ b/NanaZip.UI.Classic/SevenZip/CPP/7zip/UI/Explorer/resource.h
+@@ -12,5 +12,8 @@
+ // **************** NanaZip Modification Start ****************
+ #define IDS_CONTEXT_EXTRACT_HERE_SMART  2331
+ // **************** NanaZip Modification End ****************
++// **************** NanaZip Modification Start ****************
++#define IDS_CONTEXT_COMPRESS_TO_ZAR     2332
++// **************** NanaZip Modification End ****************
+ 
+ #define IDB_MENU_LOGO  190
+diff --git a/NanaZip.UI.Classic/SevenZip/CPP/7zip/UI/Explorer/resource2.rc b/NanaZip.UI.Classic/SevenZip/CPP/7zip/UI/Explorer/resource2.rc
+index fe683f35..4bfd2205 100644
+--- a/NanaZip.UI.Classic/SevenZip/CPP/7zip/UI/Explorer/resource2.rc
++++ b/NanaZip.UI.Classic/SevenZip/CPP/7zip/UI/Explorer/resource2.rc
+@@ -16,4 +16,7 @@ BEGIN
+   IDS_CONTEXT_COMPRESS_TO "Add to {0}"
+   IDS_CONTEXT_COMPRESS_EMAIL "Compress and email..."
+   IDS_CONTEXT_COMPRESS_TO_EMAIL "Compress to {0} and email"
++  // **************** NanaZip Modification Start ****************
++  IDS_CONTEXT_COMPRESS_TO_ZAR "Compress to Zar archive"
++  // **************** NanaZip Modification End ****************
+ END
+diff --git a/NanaZip.UI.Classic/SevenZip/CPP/7zip/UI/FileManager/MenuPage.cpp b/NanaZip.UI.Classic/SevenZip/CPP/7zip/UI/FileManager/MenuPage.cpp
+index b1133aa9..7fb9921b 100644
+--- a/NanaZip.UI.Classic/SevenZip/CPP/7zip/UI/FileManager/MenuPage.cpp
++++ b/NanaZip.UI.Classic/SevenZip/CPP/7zip/UI/FileManager/MenuPage.cpp
+@@ -59,6 +59,9 @@ static const CContextMenuItem kMenuItems[] =
+   { IDS_CONTEXT_COMPRESS, kCompress },
+   { IDS_CONTEXT_COMPRESS_TO, kCompressTo7z },
+   { IDS_CONTEXT_COMPRESS_TO, kCompressToZip },
++  // **************** NanaZip Modification Start ****************
++  { IDS_CONTEXT_COMPRESS_TO_ZAR, kCompressToZar },
++  // **************** NanaZip Modification End ****************
+ 
+   #ifndef UNDER_CE
+   { IDS_CONTEXT_COMPRESS_EMAIL, kCompressEmail },
+@@ -187,6 +190,10 @@ bool CMenuPage::OnInit()
+         s = MyFormatNew(s, s2);
+         break;
+       }
++      // **************** NanaZip Modification Start ****************
++      case IDS_CONTEXT_COMPRESS_TO_ZAR:
++        break;
++      // **************** NanaZip Modification End ****************
+     }
+ 
+     int itemIndex = _listView.InsertItem(i, s);
+diff --git a/NanaZip.UI.Modern/NanaZip.ShellExtension.cpp b/NanaZip.UI.Modern/NanaZip.ShellExtension.cpp
+index 0657de6e..a40b1a15 100644
+--- a/NanaZip.UI.Modern/NanaZip.ShellExtension.cpp
++++ b/NanaZip.UI.Modern/NanaZip.ShellExtension.cpp
+@@ -15,7 +15,7 @@
+ 
+ #include <shobjidl_core.h>
+ 
+-#include <winrt/Windows.Foundation.h>
++#include <winrt/base.h>
+ 
+ #include "../SevenZip/CPP/Common/Common.h"
+ #include "../SevenZip/CPP/Windows/DLL.h"
+@@ -190,6 +190,9 @@ namespace NanaZip::ShellExtension
+             Compress,
+             CompressTo7z,
+             CompressToZip,
++            // **************** NanaZip Modification Start ****************
++            CompressToZar,
++            // **************** NanaZip Modification End ****************
+ 
+             CompressEmail,
+             CompressTo7zEmail,
+@@ -407,6 +410,9 @@ namespace NanaZip::ShellExtension
+ 
+             std::wstring ArchiveName7z = ArchiveName + L".7z";
+             std::wstring ArchiveNameZip = ArchiveName + L".zip";
++            // **************** NanaZip Modification Start ****************
++            std::wstring ArchiveNameZar = ArchiveName + L".zar";
++            // **************** NanaZip Modification End ****************
+ 
+             switch (this->m_CommandID)
+             {
+@@ -476,6 +482,9 @@ namespace NanaZip::ShellExtension
+             case CommandID::Compress:
+             case CommandID::CompressTo7z:
+             case CommandID::CompressToZip:
++            // **************** NanaZip Modification Start ****************
++            case CommandID::CompressToZar:
++            // **************** NanaZip Modification End ****************
+             case CommandID::CompressEmail:
+             case CommandID::CompressTo7zEmail:
+             case CommandID::CompressToZipEmail:
+@@ -493,16 +502,24 @@ namespace NanaZip::ShellExtension
+                 bool Is7z = (
+                     (this->m_CommandID == CommandID::CompressTo7z) ||
+                     (this->m_CommandID == CommandID::CompressTo7zEmail));
++                // **************** NanaZip Modification Start ****************
++                bool IsZar = (this->m_CommandID == CommandID::CompressToZar);
++                // **************** NanaZip Modification End ****************
+ 
+                 std::wstring Name = (
+                     AddExtension
+                     ? ArchiveName
+-                    : (Is7z ? ArchiveName7z : ArchiveNameZip));
++                    // **************** NanaZip Modification Start ****************
++                    : (IsZar ? ArchiveNameZar
++                    // **************** NanaZip Modification End ****************
++                    : (Is7z ? ArchiveName7z : ArchiveNameZip)));
+ 
+                 CompressFiles(
+                     BaseFolder.c_str(),
+                     Name.c_str(),
+-                    Is7z ? L"7z" : L"zip",
++                    // **************** NanaZip Modification Start ****************
++                    IsZar ? L"zarchive" : (Is7z ? L"7z" : L"zip"),
++                    // **************** NanaZip Modification End ****************
+                     AddExtension,
+                     FileNames,
+                     Email,
+@@ -841,6 +858,20 @@ namespace NanaZip::ShellExtension
+                         CommandID::CompressToZip));
+             }
+ 
++            // **************** NanaZip Modification Start ****************
++            if (ContextMenuFlags & NContextMenuFlags::kCompressToZar)
++            {
++                UString TranslatedString;
++                LangString(IDS_CONTEXT_COMPRESS_TO_ZAR, TranslatedString);
++                this->m_SubCommands.push_back(
++                    winrt::make<ExplorerCommandBase>(
++                        std::wstring(
++                            TranslatedString.Ptr(),
++                            TranslatedString.Len()),
++                        CommandID::CompressToZar));
++            }
++            // **************** NanaZip Modification End ****************
++
+             if (ContextMenuFlags & NContextMenuFlags::kCompressEmail)
+             {
+                 UString TranslatedString;
+diff --git a/NanaZip.UI.Modern/SevenZip/CPP/7zip/UI/Explorer/ContextMenu.cpp b/NanaZip.UI.Modern/SevenZip/CPP/7zip/UI/Explorer/ContextMenu.cpp
+index ea1b5015..3800ca19 100644
+--- a/NanaZip.UI.Modern/SevenZip/CPP/7zip/UI/Explorer/ContextMenu.cpp
++++ b/NanaZip.UI.Modern/SevenZip/CPP/7zip/UI/Explorer/ContextMenu.cpp
+@@ -224,7 +224,10 @@ static const CContextMenuCommand g_Commands[] =
+   CMD_REC( kCompressTo7z,       "CompressTo7z",       IDS_CONTEXT_COMPRESS_TO),
+   CMD_REC( kCompressTo7zEmail,  "CompressTo7zEmail",  IDS_CONTEXT_COMPRESS_TO_EMAIL),
+   CMD_REC( kCompressToZip,      "CompressToZip",      IDS_CONTEXT_COMPRESS_TO),
+-  CMD_REC( kCompressToZipEmail, "CompressToZipEmail", IDS_CONTEXT_COMPRESS_TO_EMAIL)
++  CMD_REC( kCompressToZipEmail, "CompressToZipEmail", IDS_CONTEXT_COMPRESS_TO_EMAIL),
++  // **************** NanaZip Modification Start ****************
++  CMD_REC( kCompressToZar,      "CompressToZar",      IDS_CONTEXT_COMPRESS_TO_ZAR)
++  // **************** NanaZip Modification End ****************
+ };
+ 
+ 
+@@ -784,6 +787,10 @@ STDMETHODIMP CZipContextMenu::QueryContextMenu(HMENU hMenu, UINT indexMenu,
+     arcName7z += ".7z";
+     UString arcNameZip = arcName;
+     arcNameZip += ".zip";
++    // **************** NanaZip Modification Start ****************
++    UString arcNameZar = arcName;
++    arcNameZar += ".zar";
++    // **************** NanaZip Modification End ****************
+ 
+     // Compress
+     if ((contextMenuFlags & NContextMenuFlags::kCompress) != 0)
+@@ -874,6 +881,23 @@ STDMETHODIMP CZipContextMenu::QueryContextMenu(HMENU hMenu, UINT indexMenu,
+       MyInsertMenu(popupMenu, subIndex++, currentCommandID++, s, bitmap);
+     }
+     #endif
++
++    // **************** NanaZip Modification Start ****************
++    // CompressToZar
++    if (contextMenuFlags & NContextMenuFlags::kCompressToZar &&
++        !arcNameZar.IsEqualTo_NoCase(fs2us(fi0.Name)))
++    {
++      CCommandMapItem cmi;
++      if (_dropMode)
++        cmi.Folder = _dropPath;
++      else
++        cmi.Folder = fs2us(folderPrefix);
++      cmi.ArcName = arcNameZar;
++      cmi.ArcType = "zarchive";
++      AddCommand(kCompressToZar, mainString, cmi);
++      MyInsertMenu(popupMenu, subIndex++, currentCommandID++, mainString, bitmap);
++    }
++    // **************** NanaZip Modification End ****************
+   }
+ 
+ 
+@@ -1217,6 +1241,9 @@ HRESULT CZipContextMenu::InvokeCommandCommon(const CCommandMapItem &cmi)
+       case kCompressTo7zEmail:
+       case kCompressToZip:
+       case kCompressToZipEmail:
++      // **************** NanaZip Modification Start ****************
++      case kCompressToZar:
++      // **************** NanaZip Modification End ****************
+       {
+         const bool email =
+             (cmdID == kCompressEmail) ||
+diff --git a/NanaZip.UI.Modern/SevenZip/CPP/7zip/UI/Explorer/ContextMenu.h b/NanaZip.UI.Modern/SevenZip/CPP/7zip/UI/Explorer/ContextMenu.h
+index 525e735f..6f7534c1 100644
+--- a/NanaZip.UI.Modern/SevenZip/CPP/7zip/UI/Explorer/ContextMenu.h
++++ b/NanaZip.UI.Modern/SevenZip/CPP/7zip/UI/Explorer/ContextMenu.h
+@@ -49,6 +49,9 @@ public:
+     kCompressTo7zEmail,
+     kCompressToZip,
+     kCompressToZipEmail,
++    // **************** NanaZip Modification Start ****************
++    kCompressToZar,
++    // **************** NanaZip Modification End ****************
+     kHash_CRC32,
+     kHash_CRC64,
+     kHash_SHA1,
+diff --git a/NanaZip.UI.Modern/SevenZip/CPP/7zip/UI/Explorer/ContextMenuFlags.h b/NanaZip.UI.Modern/SevenZip/CPP/7zip/UI/Explorer/ContextMenuFlags.h
+index 1786b836..38a955a8 100644
+--- a/NanaZip.UI.Modern/SevenZip/CPP/7zip/UI/Explorer/ContextMenuFlags.h
++++ b/NanaZip.UI.Modern/SevenZip/CPP/7zip/UI/Explorer/ContextMenuFlags.h
+@@ -22,6 +22,9 @@ namespace NContextMenuFlags
+   const UInt32 kCompressTo7zEmail = 1 << 11;
+   const UInt32 kCompressToZip = 1 << 12;
+   const UInt32 kCompressToZipEmail = 1 << 13;
++  // **************** NanaZip Modification Start ****************
++  const UInt32 kCompressToZar = 1 << 14;
++  // **************** NanaZip Modification End ****************
+ 
+   const UInt32 kCRC_Cascaded = (UInt32)1 << 30;
+   const UInt32 kCRC = (UInt32)1 << 31;
+diff --git a/NanaZip.UI.Modern/SevenZip/CPP/7zip/UI/Explorer/resource.h b/NanaZip.UI.Modern/SevenZip/CPP/7zip/UI/Explorer/resource.h
+index 2fdf9e8a..d30afab8 100644
+--- a/NanaZip.UI.Modern/SevenZip/CPP/7zip/UI/Explorer/resource.h
++++ b/NanaZip.UI.Modern/SevenZip/CPP/7zip/UI/Explorer/resource.h
+@@ -12,5 +12,8 @@
+ // **************** NanaZip Modification Start ****************
+ #define IDS_CONTEXT_EXTRACT_HERE_SMART  2331
+ // **************** NanaZip Modification End ****************
++// **************** NanaZip Modification Start ****************
++#define IDS_CONTEXT_COMPRESS_TO_ZAR     2332
++// **************** NanaZip Modification End ****************
+ 
+ #define IDB_MENU_LOGO  190
+diff --git a/NanaZip.UI.Modern/SevenZip/CPP/7zip/UI/Explorer/resource2.rc b/NanaZip.UI.Modern/SevenZip/CPP/7zip/UI/Explorer/resource2.rc
+index fe683f35..4bfd2205 100644
+--- a/NanaZip.UI.Modern/SevenZip/CPP/7zip/UI/Explorer/resource2.rc
++++ b/NanaZip.UI.Modern/SevenZip/CPP/7zip/UI/Explorer/resource2.rc
+@@ -16,4 +16,7 @@ BEGIN
+   IDS_CONTEXT_COMPRESS_TO "Add to {0}"
+   IDS_CONTEXT_COMPRESS_EMAIL "Compress and email..."
+   IDS_CONTEXT_COMPRESS_TO_EMAIL "Compress to {0} and email"
++  // **************** NanaZip Modification Start ****************
++  IDS_CONTEXT_COMPRESS_TO_ZAR "Compress to Zar archive"
++  // **************** NanaZip Modification End ****************
+ END
+diff --git a/NanaZip.UI.Modern/SevenZip/CPP/7zip/UI/FileManager/MenuPage.cpp b/NanaZip.UI.Modern/SevenZip/CPP/7zip/UI/FileManager/MenuPage.cpp
+index b1133aa9..7fb9921b 100644
+--- a/NanaZip.UI.Modern/SevenZip/CPP/7zip/UI/FileManager/MenuPage.cpp
++++ b/NanaZip.UI.Modern/SevenZip/CPP/7zip/UI/FileManager/MenuPage.cpp
+@@ -59,6 +59,9 @@ static const CContextMenuItem kMenuItems[] =
+   { IDS_CONTEXT_COMPRESS, kCompress },
+   { IDS_CONTEXT_COMPRESS_TO, kCompressTo7z },
+   { IDS_CONTEXT_COMPRESS_TO, kCompressToZip },
++  // **************** NanaZip Modification Start ****************
++  { IDS_CONTEXT_COMPRESS_TO_ZAR, kCompressToZar },
++  // **************** NanaZip Modification End ****************
+ 
+   #ifndef UNDER_CE
+   { IDS_CONTEXT_COMPRESS_EMAIL, kCompressEmail },
+@@ -187,6 +190,10 @@ bool CMenuPage::OnInit()
+         s = MyFormatNew(s, s2);
+         break;
+       }
++      // **************** NanaZip Modification Start ****************
++      case IDS_CONTEXT_COMPRESS_TO_ZAR:
++        break;
++      // **************** NanaZip Modification End ****************
+     }
+ 
+     int itemIndex = _listView.InsertItem(i, s);
+diff --git a/NanaZip.Universal/SevenZip/CPP/7zip/UI/GUI/CompressDialog.cpp b/NanaZip.Universal/SevenZip/CPP/7zip/UI/GUI/CompressDialog.cpp
+index fc5b01b0..8444af80 100644
+--- a/NanaZip.Universal/SevenZip/CPP/7zip/UI/GUI/CompressDialog.cpp
++++ b/NanaZip.Universal/SevenZip/CPP/7zip/UI/GUI/CompressDialog.cpp
+@@ -357,6 +357,12 @@ static const CFormatInfo g_Formats[] =
+     (0 << 0),
+     METHODS_PAIR(g_HashMethods),
+     0
++  },
++  {
++    "zarchive",
++    (1 << 6),
++    0, NULL,
++    0
+   }
+ };
+ 
+@@ -1633,6 +1639,11 @@ void CCompressDialog::SetLevel2()
+   }
+   
+   const bool isZstd = ai.Is_Zstd();
++  // **************** NanaZip Modification Start ****************
++  const bool isZArchive = ai.Name.IsEqualTo_Ascii_NoCase("zarchive");
++  if (isZArchive)
++    level = 6;
++  // **************** NanaZip Modification End ****************
+ 
+   for (unsigned i = 0; i < sizeof(UInt32) * 8; i++)
+   {
+@@ -1644,7 +1655,9 @@ void CCompressDialog::SetLevel2()
+       s.Add_UInt32(i);
+       if (i < Z7_ARRAY_SIZE(g_Levels))
+       {
+-        const UInt32 langID = g_Levels[i];
++        // **************** NanaZip Modification Start ****************
++        const UInt32 langID = isZArchive ? IDS_METHOD_NORMAL : g_Levels[i];
++        // **************** NanaZip Modification End ****************
+         // if (fi.LevelsMask < (1 << (MY_ZSTD_LEVEL_MAX + 1)) - 1)
+         if (langID)
+           if (i != 0 || !isZstd)
+diff --git a/NanaZipPackage/Package.appxmanifest b/NanaZipPackage/Package.appxmanifest
+index 4258c5a6..ce7288b6 100644
+--- a/NanaZipPackage/Package.appxmanifest
++++ b/NanaZipPackage/Package.appxmanifest
+@@ -141,9 +141,11 @@
+               <uap:FileType>.vhdx</uap:FileType>
+               <uap:FileType>.vmdk</uap:FileType>
+               <uap:FileType>.wim</uap:FileType>
++              <uap:FileType>.wua</uap:FileType>
+               <uap:FileType>.xar</uap:FileType>
+               <uap:FileType>.xz</uap:FileType>
+               <uap:FileType>.z</uap:FileType>
++              <uap:FileType>.zar</uap:FileType>
+               <uap:FileType>.zip</uap:FileType>
+               <uap:FileType>.zipx</uap:FileType>
+               <uap:FileType>.zst</uap:FileType>
+diff --git a/NanaZipPackage/Strings/en/Legacy.resw b/NanaZipPackage/Strings/en/Legacy.resw
+index 7fb827e3..e341c8b2 100644
+--- a/NanaZipPackage/Strings/en/Legacy.resw
++++ b/NanaZipPackage/Strings/en/Legacy.resw
+@@ -603,6 +603,9 @@
+   <data name="Resource2331" xml:space="preserve">
+     <value>Extract Here (Smart)</value>
+   </data>
++  <data name="Resource2332" xml:space="preserve">
++    <value>Compress to Zar archive</value>
++  </data>
+   <data name="Resource2400" xml:space="preserve">
+     <value>Folders</value>
+   </data>
+diff --git a/NanaZipPackage/Strings/pt-br/Legacy.resw b/NanaZipPackage/Strings/pt-br/Legacy.resw
+index 98a378bd..5e00d308 100644
+--- a/NanaZipPackage/Strings/pt-br/Legacy.resw
++++ b/NanaZipPackage/Strings/pt-br/Legacy.resw
+@@ -603,6 +603,9 @@
+   <data name="Resource2331" xml:space="preserve">
+     <value>Extrair aqui (Inteligente)</value>
+   </data>
++  <data name="Resource2332" xml:space="preserve">
++    <value>Comprimir para arquivo Zar</value>
++  </data>
+   <data name="Resource2400" xml:space="preserve">
+     <value>Pastas</value>
+   </data>
+-- 
+2.54.0.windows.1
+
