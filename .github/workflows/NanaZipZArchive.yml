@@ -29,12 +29,14 @@ jobs:
       with:
         ref: ${{ github.event.repository.default_branch }}
 
-    - name: Stash patch series
+    - name: Stash patches and release files
       shell: bash
       run: |
         set -euo pipefail
         cp -r patches/zar "$RUNNER_TEMP/zar-patches"
-        ls "$RUNNER_TEMP/zar-patches"
+        mkdir -p "$RUNNER_TEMP/zar-release"
+        cp .github/zar-release/install.cmd .github/zar-release/README.md "$RUNNER_TEMP/zar-release/"
+        ls "$RUNNER_TEMP/zar-patches" "$RUNNER_TEMP/zar-release"
 
     - name: Check out upstream and apply ZAR patches
       shell: bash
@@ -136,6 +138,19 @@ jobs:
         )
         Set-Content -LiteralPath (Join-Path $out 'NanaZipZar.appinstaller') -Value $appInstaller -Encoding utf8
 
+        # User package: everything needed in one folder, with install.cmd as the entry point.
+        $zipSource = Join-Path $env:RUNNER_TEMP 'zip-source'
+        New-Item -ItemType Directory -Force -Path $zipSource | Out-Null
+        $zipFiles = @(
+            (Join-Path $out 'NanaZipZar.msixbundle'),
+            (Join-Path $out 'NanaZipZar.cer'),
+            (Join-Path $out 'NanaZipZar.appinstaller'),
+            (Join-Path $env:RUNNER_TEMP 'zar-release\install.cmd'),
+            (Join-Path $env:RUNNER_TEMP 'zar-release\README.md')
+        )
+        Copy-Item -LiteralPath $zipFiles -Destination $zipSource
+        Compress-Archive -Path (Join-Path $zipSource '*') -DestinationPath (Join-Path $out "NanaZipZar-$version.zip") -Force
+
         Get-ChildItem -LiteralPath $out -File | ForEach-Object {
             $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash
             "$hash  $($_.Name)"
@@ -156,7 +171,7 @@ jobs:
         gh release create "$TAG" \
           --repo "$GITHUB_REPOSITORY" \
           --title "NanaZip ZAR $TAG" \
-          --notes "Weekly build: upstream $UPSTREAM_REPOSITORY/$UPSTREAM_BRANCH with patches/zar applied. First install: import NanaZipZar.cer into LocalMachine\\TrustedPeople (admin), then open NanaZipZar.appinstaller. Later updates arrive through App Installer." \
+          --notes "NanaZip with ZAR support, built weekly from $UPSTREAM_REPOSITORY $UPSTREAM_BRANCH. Install: download the NanaZipZar-*.zip asset, extract all files to one folder, run install.cmd (double click) and accept the UAC prompt. Updates come through App Installer." \
           --latest \
           "$RELEASE_DIR"/*
 

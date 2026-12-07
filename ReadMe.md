@@ -1,5 +1,9 @@
 ﻿# ![NanaZip](Assets/NanaZip.png) NanaZip
 
+> **NanaZip with ZAR support.** This fork adds `.zar` archives and rebuilds NanaZip every week with them.
+> Download `NanaZipZar-*.zip` from the [latest release](https://github.com/cuesta4/NanaZip-zar/releases/latest), extract all files to one folder, and run `install.cmd`.
+> Details: [.github/zar-release/README.md](.github/zar-release/README.md).
+
 [![GitHub Actions Build Status](https://github.com/M2Team/NanaZip/actions/workflows/BuildBinaries.yml/badge.svg?branch=master&event=push)](https://github.com/M2Team/NanaZip/actions/workflows/BuildBinaries.yml?query=event%3Apush+branch%3Amaster)
 [![Total Downloads](https://img.shields.io/github/downloads/M2Team/NanaZip/total)](https://github.com/M2Team/NanaZip/releases)
 [![Rating](https://img.shields.io/endpoint?url=https%3A%2F%2Fmicrosoft-store-badge.fly.dev%2Fapi%2Frating%3FstoreId%3D9N8G7TSCL18R%26market%3DUS&style=flat&color=brightgreen)](https://www.microsoft.com/store/productId/9N8G7TSCL18R)
