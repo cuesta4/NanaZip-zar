@@ -69,15 +69,33 @@ jobs:
 
         $signtool = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction Stop |
             Sort-Object FullName -Descending | Select-Object -First 1
+        $release = Join-Path $env:RUNNER_TEMP 'release'
+        New-Item -ItemType Directory -Force -Path $release | Out-Null
         $pfx = Join-Path $env:RUNNER_TEMP 'zar-signing.pfx'
         [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:ZAR_SIGNING_PFX_BASE64))
 
-        & $signtool.FullName sign /fd SHA256 /f $pfx /p $env:ZAR_SIGNING_PFX_PASSWORD /tr $env:TIMESTAMP_URL /td SHA256 $bundle.FullName
-        if ($LASTEXITCODE -ne 0) { throw "signtool sign failed with exit code $LASTEXITCODE." }
-        & $signtool.FullName verify /pa /v $bundle.FullName
-        if ($LASTEXITCODE -ne 0) { throw "signtool verify failed with exit code $LASTEXITCODE." }
+        try {
+            # Public certificate comes from the same PFX that signs, so the published .cer always matches the signature.
+            $flags = [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::EphemeralKeySet
+            $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($pfx, $env:ZAR_SIGNING_PFX_PASSWORD, $flags)
+            $cerPath = Join-Path $release 'NanaZipZar.cer'
+            [IO.File]::WriteAllBytes($cerPath, $cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert))
+            Write-Host "Signing certificate thumbprint: $($cert.Thumbprint)  subject: $($cert.Subject)"
 
-        Remove-Item -LiteralPath $pfx -Force
+            # Trust the self-signed certificate on this runner so 'verify /pa' can build a chain.
+            $store = [System.Security.Cryptography.X509Certificates.X509Store]::new('TrustedPeople', 'LocalMachine')
+            $store.Open('ReadWrite')
+            $store.Add([System.Security.Cryptography.X509Certificates.X509Certificate2]::new($cerPath))
+            $store.Close()
+
+            & $signtool.FullName sign /fd SHA256 /f $pfx /p $env:ZAR_SIGNING_PFX_PASSWORD /tr $env:TIMESTAMP_URL /td SHA256 $bundle.FullName
+            if ($LASTEXITCODE -ne 0) { throw "signtool sign failed with exit code $LASTEXITCODE." }
+            & $signtool.FullName verify /pa /v $bundle.FullName
+            if ($LASTEXITCODE -ne 0) { throw "signtool verify failed with exit code $LASTEXITCODE." }
+        }
+        finally {
+            Remove-Item -LiteralPath $pfx -Force -ErrorAction SilentlyContinue
+        }
 
     - name: Prepare release files
       if: github.ref == 'refs/heads/main'
@@ -95,7 +113,7 @@ jobs:
 
         $bundle = Get-ChildItem -LiteralPath 'Output\Binaries\AppPackages' -Recurse -Filter '*.msixbundle' | Select-Object -First 1
         Copy-Item -LiteralPath $bundle.FullName -Destination (Join-Path $out 'NanaZipZar.msixbundle')
-        Copy-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'NanaZipZar-signing-public.cer') -Destination $out -ErrorAction SilentlyContinue
+        if (-not (Test-Path -LiteralPath (Join-Path $out 'NanaZipZar.cer'))) { throw 'Public certificate was not exported.' }
 
         $bundleUri = "https://github.com/$repo/releases/download/$tag/NanaZipZar.msixbundle"
         $latestUri = "https://github.com/$repo/releases/latest/download/NanaZipZar.appinstaller"
@@ -129,7 +147,7 @@ jobs:
         gh release create "$TAG" \
           --repo "$GITHUB_REPOSITORY" \
           --title "NanaZip ZAR $TAG" \
-          --notes "Weekly build: upstream $UPSTREAM_REPOSITORY/$UPSTREAM_BRANCH with patches/zar applied. Trust the signing certificate once, then open NanaZipZar.appinstaller to install and receive updates." \
+          --notes "Weekly build: upstream $UPSTREAM_REPOSITORY/$UPSTREAM_BRANCH with patches/zar applied. First install: import NanaZipZar.cer into LocalMachine\\TrustedPeople (admin), then open NanaZipZar.appinstaller. Later updates arrive through App Installer." \
           --latest \
           "$RELEASE_DIR"/*
 
