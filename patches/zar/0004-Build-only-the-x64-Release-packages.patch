@@ -1,0 +1,63 @@
+From 513a5cc6f9b168267ad823e6d82d42e85e7e7a75 Mon Sep 17 00:00:00 2001
+From: cuesta4 <49216888+cuesta4@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 17:35:08 -0300
+Subject: [PATCH] Build only the x64 Release packages
+
+The weekly ZAR package targets Windows x64. Drop the Debug x64 package and
+the ARM64 solution and package builds, and package only x64.
+---
+ BuildAllTargets.proj                  | 14 +-------------
+ NanaZipPackage/NanaZipPackage.wapproj |  2 +-
+ 2 files changed, 2 insertions(+), 14 deletions(-)
+
+diff --git a/BuildAllTargets.proj b/BuildAllTargets.proj
+index 5cd2d6a9..a5438a88 100644
+--- a/BuildAllTargets.proj
++++ b/BuildAllTargets.proj
+@@ -44,21 +44,9 @@
+     <ExtensionInstallerProjectPath>$(MSBuildThisFileDirectory)NanaZip.ExtensionPackage\NanaZip.ExtensionPackage.Installer.proj</ExtensionInstallerProjectPath>
+   </PropertyGroup>
+   <ItemGroup>
+-    <SolutionProjectReference Include="$(SolutionPath)">
+-      <AdditionalProperties>Configuration=Debug;Platform=x64</AdditionalProperties>   
+-    </SolutionProjectReference>
+     <SolutionProjectReference Include="$(SolutionPath)">
+       <AdditionalProperties>Configuration=Release;Platform=x64</AdditionalProperties>   
+     </SolutionProjectReference>
+-    <SolutionProjectReference Include="$(SolutionPath)">
+-      <AdditionalProperties>Configuration=Debug;Platform=ARM64</AdditionalProperties>   
+-    </SolutionProjectReference>
+-    <SolutionProjectReference Include="$(SolutionPath)">
+-      <AdditionalProperties>Configuration=Release;Platform=ARM64</AdditionalProperties>   
+-    </SolutionProjectReference>
+-    <PackageProjectReference Include="$(PackageProjectPath)">
+-      <AdditionalProperties>Configuration=Debug;Platform=x64</AdditionalProperties>
+-    </PackageProjectReference>
+     <PackageProjectReference Include="$(PackageProjectPath)">
+       <AdditionalProperties>Configuration=Release;Platform=x64</AdditionalProperties>
+     </PackageProjectReference>
+@@ -95,7 +83,7 @@
+   </Target>
+   <Target Name="Packaging">
+     <PropertyGroup>
+-      <NanaZipPackagingArchitectures Condition="'$(NanaZipPackagingArchitectures)' == ''">arm64;x64</NanaZipPackagingArchitectures>
++      <NanaZipPackagingArchitectures Condition="'$(NanaZipPackagingArchitectures)' == ''">x64</NanaZipPackagingArchitectures>
+       <InputBinariesPath>$(MSBuildThisFileDirectory)Output\Binaries\Release\</InputBinariesPath>
+       <OutputBinariesPath>$(MSBuildThisFileDirectory)Output\Binaries\Root\Binaries\</OutputBinariesPath>
+       <OutputSymbolsPath>$(MSBuildThisFileDirectory)Output\Binaries\Root\Symbols\</OutputSymbolsPath>
+diff --git a/NanaZipPackage/NanaZipPackage.wapproj b/NanaZipPackage/NanaZipPackage.wapproj
+index bf5d65e0..37c8fdb4 100644
+--- a/NanaZipPackage/NanaZipPackage.wapproj
++++ b/NanaZipPackage/NanaZipPackage.wapproj
+@@ -13,7 +13,7 @@
+     <GenerateAppInstallerFile>False</GenerateAppInstallerFile>
+     <AppxAutoIncrementPackageRevision>False</AppxAutoIncrementPackageRevision>
+     <GenerateTestArtifacts>True</GenerateTestArtifacts>
+-    <AppxBundlePlatforms>x64|arm64</AppxBundlePlatforms>
++    <AppxBundlePlatforms>x64</AppxBundlePlatforms>
+     <HoursBetweenUpdateChecks>0</HoursBetweenUpdateChecks>
+     <AppxBundle>Always</AppxBundle>
+     <AppxBundleAutoResourcePackageQualifiers>DXFeatureLevel</AppxBundleAutoResourcePackageQualifiers>
+-- 
+2.54.0.windows.1
+
