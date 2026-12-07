@@ -141,9 +141,11 @@
               <uap:FileType>.vhdx</uap:FileType>
               <uap:FileType>.vmdk</uap:FileType>
               <uap:FileType>.wim</uap:FileType>
+              <uap:FileType>.wua</uap:FileType>
               <uap:FileType>.xar</uap:FileType>
               <uap:FileType>.xz</uap:FileType>
               <uap:FileType>.z</uap:FileType>
+              <uap:FileType>.zar</uap:FileType>
               <uap:FileType>.zip</uap:FileType>
               <uap:FileType>.zipx</uap:FileType>
               <uap:FileType>.zst</uap:FileType>

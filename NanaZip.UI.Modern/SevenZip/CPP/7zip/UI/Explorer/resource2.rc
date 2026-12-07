@@ -16,4 +16,7 @@ BEGIN
   IDS_CONTEXT_COMPRESS_TO "Add to {0}"
   IDS_CONTEXT_COMPRESS_EMAIL "Compress and email..."
   IDS_CONTEXT_COMPRESS_TO_EMAIL "Compress to {0} and email"
+  // **************** NanaZip Modification Start ****************
+  IDS_CONTEXT_COMPRESS_TO_ZAR "Compress to Zar archive"
+  // **************** NanaZip Modification End ****************
 END

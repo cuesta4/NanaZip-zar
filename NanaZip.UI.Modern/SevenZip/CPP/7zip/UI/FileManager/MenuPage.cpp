@@ -59,6 +59,9 @@ static const CContextMenuItem kMenuItems[] =
   { IDS_CONTEXT_COMPRESS, kCompress },
   { IDS_CONTEXT_COMPRESS_TO, kCompressTo7z },
   { IDS_CONTEXT_COMPRESS_TO, kCompressToZip },
+  // **************** NanaZip Modification Start ****************
+  { IDS_CONTEXT_COMPRESS_TO_ZAR, kCompressToZar },
+  // **************** NanaZip Modification End ****************
 
   #ifndef UNDER_CE
   { IDS_CONTEXT_COMPRESS_EMAIL, kCompressEmail },
@@ -187,6 +190,10 @@ bool CMenuPage::OnInit()
         s = MyFormatNew(s, s2);
         break;
       }
+      // **************** NanaZip Modification Start ****************
+      case IDS_CONTEXT_COMPRESS_TO_ZAR:
+        break;
+      // **************** NanaZip Modification End ****************
     }
 
     int itemIndex = _listView.InsertItem(i, s);

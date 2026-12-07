@@ -49,6 +49,9 @@ public:
     kCompressTo7zEmail,
     kCompressToZip,
     kCompressToZipEmail,
+    // **************** NanaZip Modification Start ****************
+    kCompressToZar,
+    // **************** NanaZip Modification End ****************
     kHash_CRC32,
     kHash_CRC64,
     kHash_SHA1,

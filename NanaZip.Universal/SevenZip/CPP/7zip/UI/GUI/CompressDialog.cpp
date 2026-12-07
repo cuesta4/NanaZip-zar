@@ -357,6 +357,12 @@ static const CFormatInfo g_Formats[] =
     (0 << 0),
     METHODS_PAIR(g_HashMethods),
     0
+  },
+  {
+    "zarchive",
+    (1 << 6),
+    0, NULL,
+    0
   }
 };
 
@@ -1633,6 +1639,11 @@ void CCompressDialog::SetLevel2()
   }
   
   const bool isZstd = ai.Is_Zstd();
+  // **************** NanaZip Modification Start ****************
+  const bool isZArchive = ai.Name.IsEqualTo_Ascii_NoCase("zarchive");
+  if (isZArchive)
+    level = 6;
+  // **************** NanaZip Modification End ****************
 
   for (unsigned i = 0; i < sizeof(UInt32) * 8; i++)
   {
@@ -1644,7 +1655,9 @@ void CCompressDialog::SetLevel2()
       s.Add_UInt32(i);
       if (i < Z7_ARRAY_SIZE(g_Levels))
       {
-        const UInt32 langID = g_Levels[i];
+        // **************** NanaZip Modification Start ****************
+        const UInt32 langID = isZArchive ? IDS_METHOD_NORMAL : g_Levels[i];
+        // **************** NanaZip Modification End ****************
         // if (fi.LevelsMask < (1 << (MY_ZSTD_LEVEL_MAX + 1)) - 1)
         if (langID)
           if (i != 0 || !isZstd)

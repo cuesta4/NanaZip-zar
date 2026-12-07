@@ -224,7 +224,10 @@ static const CContextMenuCommand g_Commands[] =
   CMD_REC( kCompressTo7z,       "CompressTo7z",       IDS_CONTEXT_COMPRESS_TO),
   CMD_REC( kCompressTo7zEmail,  "CompressTo7zEmail",  IDS_CONTEXT_COMPRESS_TO_EMAIL),
   CMD_REC( kCompressToZip,      "CompressToZip",      IDS_CONTEXT_COMPRESS_TO),
-  CMD_REC( kCompressToZipEmail, "CompressToZipEmail", IDS_CONTEXT_COMPRESS_TO_EMAIL)
+  CMD_REC( kCompressToZipEmail, "CompressToZipEmail", IDS_CONTEXT_COMPRESS_TO_EMAIL),
+  // **************** NanaZip Modification Start ****************
+  CMD_REC( kCompressToZar,      "CompressToZar",      IDS_CONTEXT_COMPRESS_TO_ZAR)
+  // **************** NanaZip Modification End ****************
 };
 
 
@@ -784,6 +787,10 @@ STDMETHODIMP CZipContextMenu::QueryContextMenu(HMENU hMenu, UINT indexMenu,
     arcName7z += ".7z";
     UString arcNameZip = arcName;
     arcNameZip += ".zip";
+    // **************** NanaZip Modification Start ****************
+    UString arcNameZar = arcName;
+    arcNameZar += ".zar";
+    // **************** NanaZip Modification End ****************
 
     // Compress
     if ((contextMenuFlags & NContextMenuFlags::kCompress) != 0)
@@ -874,6 +881,23 @@ STDMETHODIMP CZipContextMenu::QueryContextMenu(HMENU hMenu, UINT indexMenu,
       MyInsertMenu(popupMenu, subIndex++, currentCommandID++, s, bitmap);
     }
     #endif
+
+    // **************** NanaZip Modification Start ****************
+    // CompressToZar
+    if (contextMenuFlags & NContextMenuFlags::kCompressToZar &&
+        !arcNameZar.IsEqualTo_NoCase(fs2us(fi0.Name)))
+    {
+      CCommandMapItem cmi;
+      if (_dropMode)
+        cmi.Folder = _dropPath;
+      else
+        cmi.Folder = fs2us(folderPrefix);
+      cmi.ArcName = arcNameZar;
+      cmi.ArcType = "zarchive";
+      AddCommand(kCompressToZar, mainString, cmi);
+      MyInsertMenu(popupMenu, subIndex++, currentCommandID++, mainString, bitmap);
+    }
+    // **************** NanaZip Modification End ****************
   }
 
 
@@ -1217,6 +1241,9 @@ HRESULT CZipContextMenu::InvokeCommandCommon(const CCommandMapItem &cmi)
       case kCompressTo7zEmail:
       case kCompressToZip:
       case kCompressToZipEmail:
+      // **************** NanaZip Modification Start ****************
+      case kCompressToZar:
+      // **************** NanaZip Modification End ****************
       {
         const bool email =
             (cmdID == kCompressEmail) ||

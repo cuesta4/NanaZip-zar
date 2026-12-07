@@ -17,7 +17,7 @@
       <ClCompile Include="$(MSBuildThisFileDirectory)NanaZip.Modern.Wrapper.cpp" />
     </ItemGroup>
   </Target>
-  <ItemGroup>
+  <ItemGroup Condition="'$(NanaZipModernBuildProjectReference)' != 'false'">
     <ProjectReference Include="$(MSBuildThisFileDirectory)NanaZip.Modern.vcxproj">
       <Project>{1AB11057-1F48-44D2-A913-C945BFC1AA93}</Project>
     </ProjectReference>

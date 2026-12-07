@@ -15,7 +15,7 @@
 
 #include <shobjidl_core.h>
 
-#include <winrt/Windows.Foundation.h>
+#include <winrt/base.h>
 
 #include "../SevenZip/CPP/Common/Common.h"
 #include "../SevenZip/CPP/Windows/DLL.h"
@@ -190,6 +190,9 @@ namespace NanaZip::ShellExtension
             Compress,
             CompressTo7z,
             CompressToZip,
+            // **************** NanaZip Modification Start ****************
+            CompressToZar,
+            // **************** NanaZip Modification End ****************
 
             CompressEmail,
             CompressTo7zEmail,
@@ -407,6 +410,9 @@ namespace NanaZip::ShellExtension
 
             std::wstring ArchiveName7z = ArchiveName + L".7z";
             std::wstring ArchiveNameZip = ArchiveName + L".zip";
+            // **************** NanaZip Modification Start ****************
+            std::wstring ArchiveNameZar = ArchiveName + L".zar";
+            // **************** NanaZip Modification End ****************
 
             switch (this->m_CommandID)
             {
@@ -476,6 +482,9 @@ namespace NanaZip::ShellExtension
             case CommandID::Compress:
             case CommandID::CompressTo7z:
             case CommandID::CompressToZip:
+            // **************** NanaZip Modification Start ****************
+            case CommandID::CompressToZar:
+            // **************** NanaZip Modification End ****************
             case CommandID::CompressEmail:
             case CommandID::CompressTo7zEmail:
             case CommandID::CompressToZipEmail:
@@ -493,16 +502,24 @@ namespace NanaZip::ShellExtension
                 bool Is7z = (
                     (this->m_CommandID == CommandID::CompressTo7z) ||
                     (this->m_CommandID == CommandID::CompressTo7zEmail));
+                // **************** NanaZip Modification Start ****************
+                bool IsZar = (this->m_CommandID == CommandID::CompressToZar);
+                // **************** NanaZip Modification End ****************
 
                 std::wstring Name = (
                     AddExtension
                     ? ArchiveName
-                    : (Is7z ? ArchiveName7z : ArchiveNameZip));
+                    // **************** NanaZip Modification Start ****************
+                    : (IsZar ? ArchiveNameZar
+                    // **************** NanaZip Modification End ****************
+                    : (Is7z ? ArchiveName7z : ArchiveNameZip)));
 
                 CompressFiles(
                     BaseFolder.c_str(),
                     Name.c_str(),
-                    Is7z ? L"7z" : L"zip",
+                    // **************** NanaZip Modification Start ****************
+                    IsZar ? L"zarchive" : (Is7z ? L"7z" : L"zip"),
+                    // **************** NanaZip Modification End ****************
                     AddExtension,
                     FileNames,
                     Email,
@@ -840,6 +857,20 @@ namespace NanaZip::ShellExtension
                             TranslatedString.Len()),
                         CommandID::CompressToZip));
             }
+
+            // **************** NanaZip Modification Start ****************
+            if (ContextMenuFlags & NContextMenuFlags::kCompressToZar)
+            {
+                UString TranslatedString;
+                LangString(IDS_CONTEXT_COMPRESS_TO_ZAR, TranslatedString);
+                this->m_SubCommands.push_back(
+                    winrt::make<ExplorerCommandBase>(
+                        std::wstring(
+                            TranslatedString.Ptr(),
+                            TranslatedString.Len()),
+                        CommandID::CompressToZar));
+            }
+            // **************** NanaZip Modification End ****************
 
             if (ContextMenuFlags & NContextMenuFlags::kCompressEmail)
             {

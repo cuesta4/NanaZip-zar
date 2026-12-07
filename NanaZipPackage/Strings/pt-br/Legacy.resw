@@ -603,6 +603,9 @@
   <data name="Resource2331" xml:space="preserve">
     <value>Extrair aqui (Inteligente)</value>
   </data>
+  <data name="Resource2332" xml:space="preserve">
+    <value>Comprimir para arquivo Zar</value>
+  </data>
   <data name="Resource2400" xml:space="preserve">
     <value>Pastas</value>
   </data>

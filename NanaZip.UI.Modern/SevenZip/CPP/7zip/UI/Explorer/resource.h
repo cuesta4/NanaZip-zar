@@ -12,5 +12,8 @@
 // **************** NanaZip Modification Start ****************
 #define IDS_CONTEXT_EXTRACT_HERE_SMART  2331
 // **************** NanaZip Modification End ****************
+// **************** NanaZip Modification Start ****************
+#define IDS_CONTEXT_COMPRESS_TO_ZAR     2332
+// **************** NanaZip Modification End ****************
 
 #define IDB_MENU_LOGO  190
