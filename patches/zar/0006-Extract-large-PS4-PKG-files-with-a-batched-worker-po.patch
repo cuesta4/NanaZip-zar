@@ -1,0 +1,352 @@
+From 940ef0c70ae7333288110c3c74625835d9d990c3 Mon Sep 17 00:00:00 2001
+From: cuesta4 <49216888+cuesta4@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 12:21:22 -0300
+Subject: [PATCH] Extract large PS4 PKG files with a batched worker pool
+
+---
+ .../Extensions/Ps4Pkg/Ps4PkgHandler.cpp       | 284 +++++++++++++++++-
+ 1 file changed, 283 insertions(+), 1 deletion(-)
+
+diff --git a/NanaZip.Core/Extensions/Ps4Pkg/Ps4PkgHandler.cpp b/NanaZip.Core/Extensions/Ps4Pkg/Ps4PkgHandler.cpp
+index 345a74ac..47b4e0a5 100644
+--- a/NanaZip.Core/Extensions/Ps4Pkg/Ps4PkgHandler.cpp
++++ b/NanaZip.Core/Extensions/Ps4Pkg/Ps4PkgHandler.cpp
+@@ -18,9 +18,13 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <atomic>
++#include <condition_variable>
+ #include <cstdint>
+ #include <cstring>
++#include <mutex>
+ #include <string>
++#include <thread>
+ #include <unordered_map>
+ #include <vector>
+ 
+@@ -178,6 +182,162 @@ std::string SanitizeRelPath(std::string path)
+   return path;
+ }
+ 
++constexpr size_t kMtBatchBlocks = 64;
++constexpr uint32_t kMtMinBlocks = 8;
++
++struct CBlockTask
++{
++  size_t rawOffset = 0;    // Byte offset into rawBatch of aligned XTS start
++  size_t leadingBytes = 0; // Offset within aligned XTS buffer to PFSC block start
++  size_t sectorSize = 0;   // Compressed (or raw 0x10000) PFSC block length
++  size_t readSize = 0;     // Sector-aligned length to XTS-decrypt
++  uint64_t startSector = 0;
++  size_t outOffset = 0;    // Byte offset into outBatch
++};
++
++class CPfsWorkerPool
++{
++public:
++  explicit CPfsWorkerPool(size_t workerCount)
++  {
++    _threads.reserve(workerCount);
++    for (size_t i = 0; i < workerCount; ++i)
++      _threads.emplace_back([this]() { WorkerLoop(); });
++  }
++
++  ~CPfsWorkerPool()
++  {
++    {
++      std::lock_guard<std::mutex> lock(_mutex);
++      _stop = true;
++      ++_generation;
++    }
++    _cvStart.notify_all();
++    for (std::thread &t : _threads)
++    {
++      if (t.joinable())
++        t.join();
++    }
++  }
++
++  bool RunBatch(
++      const CPfsXtsContext *xts,
++      const uint8_t *rawBatch,
++      uint8_t *outBatch,
++      const CBlockTask *tasks,
++      size_t taskCount)
++  {
++    if (taskCount == 0)
++      return true;
++    {
++      std::lock_guard<std::mutex> lock(_mutex);
++      _xts = xts;
++      _rawBatch = rawBatch;
++      _outBatch = outBatch;
++      _tasks = tasks;
++      _taskCount = taskCount;
++      _nextIndex.store(0, std::memory_order_relaxed);
++      _failed.store(false, std::memory_order_relaxed);
++      _remaining = _threads.size();
++      ++_generation;
++    }
++    _cvStart.notify_all();
++
++    std::unique_lock<std::mutex> lock(_mutex);
++    _cvDone.wait(lock, [this]() { return _remaining == 0; });
++    return !_failed.load(std::memory_order_relaxed);
++  }
++
++  size_t Size() const noexcept { return _threads.size(); }
++
++private:
++  void WorkerLoop()
++  {
++    CMyComPtr2<ISequentialInStream, CMemoryInStream> memIn;
++    CMyComPtr2<ISequentialOutStream, CMemoryOutStream> memOut;
++    memIn.Create_if_Empty();
++    memOut.Create_if_Empty();
++    NCompress::NZlib::CDecoder zlibDecoder;
++    zlibDecoder.IsAdlerOptional = true;
++    std::vector<uint8_t> localXtsBuf;
++    uint64_t seenGen = 0;
++
++    for (;;)
++    {
++      const CPfsXtsContext *xts = nullptr;
++      const uint8_t *rawBatch = nullptr;
++      uint8_t *outBatch = nullptr;
++      const CBlockTask *tasks = nullptr;
++      size_t taskCount = 0;
++
++      {
++        std::unique_lock<std::mutex> lock(_mutex);
++        _cvStart.wait(lock, [this, seenGen]() { return _generation != seenGen; });
++        if (_stop)
++          return;
++        seenGen = _generation;
++        xts = _xts;
++        rawBatch = _rawBatch;
++        outBatch = _outBatch;
++        tasks = _tasks;
++        taskCount = _taskCount;
++      }
++
++      for (;;)
++      {
++        if (_failed.load(std::memory_order_relaxed))
++          break;
++        const size_t idx = _nextIndex.fetch_add(1, std::memory_order_relaxed);
++        if (idx >= taskCount)
++          break;
++
++        const CBlockTask &task = tasks[idx];
++        if (localXtsBuf.size() < task.readSize)
++          localXtsBuf.resize(task.readSize);
++
++        // Read rawBatch strictly read-only so adjacent blocks sharing an XTS sector never race.
++        if (!xts->DecryptSectors(
++                rawBatch + task.rawOffset,
++                localXtsBuf.data(),
++                task.readSize,
++                task.startSector) ||
++            !DecompressPfscBlock(
++                zlibDecoder, memIn.ClsPtr(), memOut.ClsPtr(),
++                localXtsBuf.data() + task.leadingBytes,
++                task.sectorSize,
++                outBatch + task.outOffset,
++                kPfsBlockSize))
++        {
++          _failed.store(true, std::memory_order_relaxed);
++          break;
++        }
++      }
++
++      {
++        std::lock_guard<std::mutex> lock(_mutex);
++        if (--_remaining == 0)
++          _cvDone.notify_one();
++      }
++    }
++  }
++
++  std::vector<std::thread> _threads;
++  std::mutex _mutex;
++  std::condition_variable _cvStart;
++  std::condition_variable _cvDone;
++  uint64_t _generation = 0;
++  size_t _remaining = 0;
++  bool _stop = false;
++
++  const CPfsXtsContext *_xts = nullptr;
++  const uint8_t *_rawBatch = nullptr;
++  uint8_t *_outBatch = nullptr;
++  const CBlockTask *_tasks = nullptr;
++  size_t _taskCount = 0;
++  std::atomic<size_t> _nextIndex{0};
++  std::atomic<bool> _failed{false};
++};
++
+ } // namespace
+ 
+ Z7_CLASS_IMP_CHandler_IInArchive_0
+@@ -209,6 +369,7 @@ Z7_CLASS_IMP_CHandler_IInArchive_0
+       CMemoryOutStream *memOut,
+       std::vector<uint8_t> &rawBuf,
+       std::vector<uint8_t> &decBuf,
++      CPfsWorkerPool *pool,
+       uint64_t &completed,
+       IArchiveExtractCallback *cb) const;
+ };
+@@ -634,6 +795,7 @@ HRESULT CHandler::ExtractPfsFile(
+     CMemoryOutStream *memOut,
+     std::vector<uint8_t> &rawBuf,
+     std::vector<uint8_t> &decBuf,
++    CPfsWorkerPool *pool,
+     uint64_t &completed,
+     IArchiveExtractCallback *cb) const
+ {
+@@ -642,6 +804,121 @@ HRESULT CHandler::ExtractPfsFile(
+     return S_OK;
+ 
+   uint64_t remaining = static_cast<uint64_t>(inode.size);
++
++  // Batched multi-threaded path for larger files.
++  if (pool && pool->Size() > 1 && inode.blocks >= kMtMinBlocks)
++  {
++    std::vector<CBlockTask> tasks;
++    tasks.reserve(kMtBatchBlocks);
++    decBuf.resize(kMtBatchBlocks * kPfsBlockSize);
++
++    for (uint32_t base = 0; base < inode.blocks && remaining > 0; )
++    {
++      const size_t batchCount = std::min<size_t>(kMtBatchBlocks, inode.blocks - base);
++      tasks.clear();
++
++      bool contiguous = true;
++      uint64_t minAligned = 0;
++      uint64_t maxEnd = 0;
++      size_t totalRawNeeded = 0;
++
++      for (size_t k = 0; k < batchCount; ++k)
++      {
++        const size_t mapIdx = static_cast<size_t>(inode.loc) + base + k;
++        if (mapIdx + 1 >= _sectorMap.size())
++          return S_FALSE;
++
++        const uint64_t sectorOffset = _sectorMap[mapIdx];
++        const uint64_t nextOffset = _sectorMap[mapIdx + 1];
++        if (nextOffset < sectorOffset)
++          return S_FALSE;
++        const size_t sectorSize = static_cast<size_t>(nextOffset - sectorOffset);
++        if (sectorSize > kPfsBlockSize)
++          return S_FALSE;
++
++        const uint64_t pfsRelOffset = static_cast<uint64_t>(_pfscOffset) + sectorOffset;
++        const uint64_t alignedPfsOffset = pfsRelOffset & ~static_cast<uint64_t>(kXtsSectorSize - 1);
++        const size_t leadingBytes = static_cast<size_t>(pfsRelOffset - alignedPfsOffset);
++        const size_t readSize = (leadingBytes + sectorSize + kXtsSectorSize - 1) &
++                                ~static_cast<size_t>(kXtsSectorSize - 1);
++
++        if (k == 0)
++        {
++          minAligned = alignedPfsOffset;
++          maxEnd = alignedPfsOffset + readSize;
++        }
++        else if (alignedPfsOffset < minAligned || alignedPfsOffset > maxEnd + (1u << 20))
++        {
++          contiguous = false;
++        }
++        else if (alignedPfsOffset + readSize > maxEnd)
++        {
++          maxEnd = alignedPfsOffset + readSize;
++        }
++
++        CBlockTask task;
++        task.rawOffset = totalRawNeeded;
++        task.leadingBytes = leadingBytes;
++        task.sectorSize = sectorSize;
++        task.readSize = readSize;
++        task.startSector = alignedPfsOffset / kXtsSectorSize;
++        task.outOffset = k * kPfsBlockSize;
++        tasks.push_back(task);
++        totalRawNeeded += readSize;
++      }
++
++      if (contiguous && (maxEnd - minAligned) <= (kMtBatchBlocks * (kPfsBlockSize + kXtsSectorSize) * 2))
++      {
++        const size_t rangeSize = static_cast<size_t>(maxEnd - minAligned);
++        rawBuf.resize(rangeSize);
++        size_t got = 0;
++        RINOK(ReadAt(_pfsImageOffset + minAligned, rawBuf.data(), rangeSize, &got));
++        if (got < rangeSize)
++          std::memset(rawBuf.data() + got, 0, rangeSize - got);
++
++        for (size_t k = 0; k < batchCount; ++k)
++        {
++          const uint64_t pfsRelOffset = static_cast<uint64_t>(_pfscOffset) +
++              _sectorMap[static_cast<size_t>(inode.loc) + base + k];
++          const uint64_t alignedPfsOffset = pfsRelOffset & ~static_cast<uint64_t>(kXtsSectorSize - 1);
++          const size_t rel = static_cast<size_t>(alignedPfsOffset - minAligned);
++          if (rel + tasks[k].leadingBytes + tasks[k].sectorSize > got)
++            return S_FALSE;
++          tasks[k].rawOffset = rel;
++        }
++      }
++      else
++      {
++        rawBuf.resize(totalRawNeeded);
++        for (size_t k = 0; k < batchCount; ++k)
++        {
++          const uint64_t alignedPfsOffset = tasks[k].startSector * kXtsSectorSize;
++          size_t got = 0;
++          RINOK(ReadAt(_pfsImageOffset + alignedPfsOffset, rawBuf.data() + tasks[k].rawOffset, tasks[k].readSize, &got));
++          if (got < tasks[k].leadingBytes + tasks[k].sectorSize)
++            return S_FALSE;
++          if (got < tasks[k].readSize)
++            std::memset(rawBuf.data() + tasks[k].rawOffset + got, 0, tasks[k].readSize - got);
++        }
++      }
++
++      if (!pool->RunBatch(&_xts, rawBuf.data(), decBuf.data(), tasks.data(), batchCount))
++        return S_FALSE;
++
++      const uint64_t batchUncomp = static_cast<uint64_t>(batchCount) * kPfsBlockSize;
++      const size_t toWrite = static_cast<size_t>(std::min<uint64_t>(remaining, batchUncomp));
++      if (outStream)
++        RINOK(WriteStream(outStream, decBuf.data(), toWrite));
++
++      remaining -= toWrite;
++      completed += toWrite;
++      RINOK(cb->SetCompleted(&completed));
++      base += static_cast<uint32_t>(batchCount);
++    }
++
++    return S_OK;
++  }
++
+   decBuf.resize(kPfsBlockSize);
+ 
+   for (uint32_t j = 0; j < inode.blocks && remaining > 0; ++j)
+@@ -804,6 +1081,11 @@ Z7_COM7F_IMF(CHandler::Extract(
+   std::vector<uint8_t> decBuf;
+   uint64_t completed = 0;
+ 
++  const size_t hwThreads = std::clamp<size_t>(std::thread::hardware_concurrency(), 1u, 16u);
++  const bool needPool = hwThreads > 1 && totalSize >= static_cast<UInt64>(kMtMinBlocks) * kPfsBlockSize;
++  CPfsWorkerPool workerPool(needPool ? hwThreads : 0);
++  CPfsWorkerPool *poolPtr = needPool ? &workerPool : nullptr;
++
+   for (UInt32 i = 0; i < numItems; ++i)
+   {
+     const UInt32 idx = allFilesMode ? i : indices[i];
+@@ -834,7 +1116,7 @@ Z7_COM7F_IMF(CHandler::Extract(
+       const HRESULT hr = ExtractPfsFile(
+           item, testMode ? nullptr : outStream,
+           zlibDecoder, memIn.ClsPtr(), memOut.ClsPtr(), rawBuf, decBuf,
+-          completed, extractCallback);
++          poolPtr, completed, extractCallback);
+       if (hr == E_ABORT)
+         return E_ABORT;
+       opRes = SUCCEEDED(hr) ? (hr == S_OK ? NExtract::NOperationResult::kOK : NExtract::NOperationResult::kDataError)
+-- 
+2.54.0.windows.1
+
