@@ -1,0 +1,2339 @@
+From db6ddb27c1718690f3c5d4f9edcd6a3f9096f74a Mon Sep 17 00:00:00 2001
+From: cuesta4 <49216888+cuesta4@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 12:08:03 -0300
+Subject: [PATCH] Add PS4 PKG read-only archive handler
+
+---
+ .../Extensions/Ps4Pkg/Ps4PkgCrypto.cpp        | 355 +++++++
+ NanaZip.Core/Extensions/Ps4Pkg/Ps4PkgCrypto.h |  59 ++
+ .../Extensions/Ps4Pkg/Ps4PkgHandler.cpp       | 865 ++++++++++++++++++
+ NanaZip.Core/Extensions/Ps4Pkg/Ps4PkgKeys.h   | 232 +++++
+ NanaZip.Core/Extensions/Ps4Pkg/Ps4PkgTypes.h  | 696 ++++++++++++++
+ NanaZip.Core/NanaZip.Core.vcxproj             |   5 +
+ NanaZip.Core/NanaZip.Core.vcxproj.filters     |  18 +
+ NanaZipPackage/Package.appxmanifest           |   1 +
+ 8 files changed, 2231 insertions(+)
+ create mode 100644 NanaZip.Core/Extensions/Ps4Pkg/Ps4PkgCrypto.cpp
+ create mode 100644 NanaZip.Core/Extensions/Ps4Pkg/Ps4PkgCrypto.h
+ create mode 100644 NanaZip.Core/Extensions/Ps4Pkg/Ps4PkgHandler.cpp
+ create mode 100644 NanaZip.Core/Extensions/Ps4Pkg/Ps4PkgKeys.h
+ create mode 100644 NanaZip.Core/Extensions/Ps4Pkg/Ps4PkgTypes.h
+
+diff --git a/NanaZip.Core/Extensions/Ps4Pkg/Ps4PkgCrypto.cpp b/NanaZip.Core/Extensions/Ps4Pkg/Ps4PkgCrypto.cpp
+new file mode 100644
+index 00000000..609a54e4
+--- /dev/null
++++ b/NanaZip.Core/Extensions/Ps4Pkg/Ps4PkgCrypto.cpp
+@@ -0,0 +1,355 @@
++// Ps4PkgCrypto.cpp
++
++#include "../../SevenZip/CPP/7zip/Archive/StdAfx.h"
++
++#include "Ps4PkgCrypto.h"
++#include "Ps4PkgKeys.h"
++#include "Ps4PkgTypes.h"
++
++#include "../../SevenZip/C/Sha256.h"
++#include "../../SevenZip/CPP/7zip/Crypto/HmacSha256.h"
++
++#include <bcrypt.h>
++#include <cstring>
++#include <vector>
++
++#pragma comment(lib, "bcrypt.lib")
++
++namespace NArchive {
++namespace NPS4PKG {
++
++namespace {
++
++inline void XtsMult(uint8_t tweak[16]) noexcept
++{
++  uint8_t carry = 0;
++  for (int i = 0; i < 16; ++i)
++  {
++    const uint8_t nextCarry = (tweak[i] >> 7) & 1u;
++    tweak[i] = static_cast<uint8_t>((tweak[i] << 1) | carry);
++    carry = nextCarry;
++  }
++  if (carry != 0)
++    tweak[0] ^= 0x87u;
++}
++
++inline void XorBlock16(uint8_t *dst, const uint8_t *a, const uint8_t *b) noexcept
++{
++  uint64_t a0, a1, b0, b1;
++  std::memcpy(&a0, a, 8);
++  std::memcpy(&a1, a + 8, 8);
++  std::memcpy(&b0, b, 8);
++  std::memcpy(&b1, b + 8, 8);
++  a0 ^= b0;
++  a1 ^= b1;
++  std::memcpy(dst, &a0, 8);
++  std::memcpy(dst + 8, &a1, 8);
++}
++
++std::vector<uint8_t> BuildRsaFullPrivateBlob(const Rsa2048Keyset &k)
++{
++  const size_t totalSize =
++      sizeof(BCRYPT_RSAKEY_BLOB) +
++      k.publicExponentSize +
++      k.modulusSize +
++      k.prime1Size +
++      k.prime2Size +
++      k.exponent1Size +
++      k.exponent2Size +
++      k.coefficientSize +
++      k.privateExponentSize;
++
++  std::vector<uint8_t> blob(totalSize);
++  auto *hdr = reinterpret_cast<BCRYPT_RSAKEY_BLOB *>(blob.data());
++  hdr->Magic = BCRYPT_RSAFULLPRIVATE_MAGIC;
++  hdr->BitLength = 2048;
++  hdr->cbPublicExp = static_cast<ULONG>(k.publicExponentSize);
++  hdr->cbModulus = static_cast<ULONG>(k.modulusSize);
++  hdr->cbPrime1 = static_cast<ULONG>(k.prime1Size);
++  hdr->cbPrime2 = static_cast<ULONG>(k.prime2Size);
++
++  uint8_t *p = blob.data() + sizeof(BCRYPT_RSAKEY_BLOB);
++  auto append = [&p](const uint8_t *src, size_t n) {
++    std::memcpy(p, src, n);
++    p += n;
++  };
++  append(k.publicExponent, k.publicExponentSize);
++  append(k.modulus, k.modulusSize);
++  append(k.prime1, k.prime1Size);
++  append(k.prime2, k.prime2Size);
++  append(k.exponent1, k.exponent1Size);
++  append(k.exponent2, k.exponent2Size);
++  append(k.coefficient, k.coefficientSize);
++  append(k.privateExponent, k.privateExponentSize);
++  return blob;
++}
++
++} // namespace
++
++bool Rsa2048DecryptDk3(
++    const uint8_t ciphertext[256],
++    uint8_t outKey[32],
++    bool isDk3) noexcept
++{
++  try
++  {
++    const Rsa2048Keyset &keyset = isDk3 ? kPkgDerivedKey3Keyset : kFakeKeyset;
++    std::vector<uint8_t> blob = BuildRsaFullPrivateBlob(keyset);
++
++    BCRYPT_ALG_HANDLE alg = nullptr;
++    if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(
++            &alg, BCRYPT_RSA_ALGORITHM, nullptr, 0)))
++      return false;
++
++    BCRYPT_KEY_HANDLE key = nullptr;
++    NTSTATUS status = BCryptImportKeyPair(
++        alg, nullptr, BCRYPT_RSAFULLPRIVATE_BLOB, &key,
++        blob.data(), static_cast<ULONG>(blob.size()), 0);
++    if (!BCRYPT_SUCCESS(status))
++    {
++      BCryptCloseAlgorithmProvider(alg, 0);
++      return false;
++    }
++
++    uint8_t decrypted[256] = {};
++    ULONG cbResult = 0;
++    status = BCryptDecrypt(
++        key,
++        const_cast<PUCHAR>(ciphertext), 256,
++        nullptr,
++        nullptr, 0,
++        decrypted, sizeof(decrypted),
++        &cbResult,
++        BCRYPT_PAD_PKCS1);
++
++    BCryptDestroyKey(key);
++    BCryptCloseAlgorithmProvider(alg, 0);
++
++    if (!BCRYPT_SUCCESS(status) || cbResult < 32)
++      return false;
++
++    std::memcpy(outKey, decrypted, 32);
++    return true;
++  }
++  catch (...)
++  {
++    return false;
++  }
++}
++
++void IvKeyHash256(const uint8_t input[64], uint8_t outIvKey[32]) noexcept
++{
++  CSha256 sha;
++  Sha256_Init(&sha);
++  Sha256_Update(&sha, input, 64);
++  Sha256_Final(&sha, outIvKey);
++}
++
++bool Aes128CbcDecrypt(
++    const uint8_t ivKey[32],
++    const uint8_t *ciphertext,
++    uint8_t *plaintext,
++    size_t size) noexcept
++{
++  const size_t alignedSize = size & ~static_cast<size_t>(15);
++  if (alignedSize == 0)
++    return true;
++
++  BCRYPT_ALG_HANDLE alg = nullptr;
++  if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(
++          &alg, BCRYPT_AES_ALGORITHM, nullptr, 0)))
++    return false;
++
++  NTSTATUS status = BCryptSetProperty(
++      alg, BCRYPT_CHAINING_MODE,
++      reinterpret_cast<PUCHAR>(const_cast<wchar_t *>(BCRYPT_CHAIN_MODE_CBC)),
++      sizeof(BCRYPT_CHAIN_MODE_CBC), 0);
++  if (!BCRYPT_SUCCESS(status))
++  {
++    BCryptCloseAlgorithmProvider(alg, 0);
++    return false;
++  }
++
++  BCRYPT_KEY_HANDLE key = nullptr;
++  // ivKey layout matches shadPS4: [0..15] = IV, [16..31] = AES-128 key.
++  status = BCryptGenerateSymmetricKey(
++      alg, &key, nullptr, 0,
++      const_cast<PUCHAR>(ivKey + 16), 16, 0);
++  if (!BCRYPT_SUCCESS(status))
++  {
++    BCryptCloseAlgorithmProvider(alg, 0);
++    return false;
++  }
++
++  uint8_t iv[16];
++  std::memcpy(iv, ivKey, 16);
++
++  ULONG cbResult = 0;
++  status = BCryptDecrypt(
++      key,
++      const_cast<PUCHAR>(ciphertext), static_cast<ULONG>(alignedSize),
++      nullptr,
++      iv, sizeof(iv),
++      plaintext, static_cast<ULONG>(alignedSize),
++      &cbResult,
++      0);
++
++  BCryptDestroyKey(key);
++  BCryptCloseAlgorithmProvider(alg, 0);
++  return BCRYPT_SUCCESS(status) && cbResult == static_cast<ULONG>(alignedSize);
++}
++
++void PfsGenCryptoKey(
++    const uint8_t ekpfs[32],
++    const uint8_t seed[16],
++    uint8_t outDataKey[16],
++    uint8_t outTweakKey[16]) noexcept
++{
++  uint8_t msg[20];
++  const uint32_t index = 1;
++  std::memcpy(msg, &index, sizeof(index));
++  std::memcpy(msg + 4, seed, 16);
++
++  uint8_t digest[SHA256_DIGEST_SIZE];
++  NCrypto::NSha256::CHmac hmac;
++  hmac.SetKey(ekpfs, 32);
++  hmac.Update(msg, sizeof(msg));
++  hmac.Final(digest);
++
++  std::memcpy(outTweakKey, digest, 16);
++  std::memcpy(outDataKey, digest + 16, 16);
++}
++
++CPfsXtsContext::~CPfsXtsContext() noexcept
++{
++  Reset();
++}
++
++void CPfsXtsContext::Reset() noexcept
++{
++  if (_tweakKeyHandle)
++  {
++    BCryptDestroyKey(static_cast<BCRYPT_KEY_HANDLE>(_tweakKeyHandle));
++    _tweakKeyHandle = nullptr;
++  }
++  if (_dataKeyHandle)
++  {
++    BCryptDestroyKey(static_cast<BCRYPT_KEY_HANDLE>(_dataKeyHandle));
++    _dataKeyHandle = nullptr;
++  }
++  if (_alg)
++  {
++    BCryptCloseAlgorithmProvider(static_cast<BCRYPT_ALG_HANDLE>(_alg), 0);
++    _alg = nullptr;
++  }
++}
++
++bool CPfsXtsContext::Init(
++    const uint8_t dataKey[16],
++    const uint8_t tweakKey[16]) noexcept
++{
++  Reset();
++
++  BCRYPT_ALG_HANDLE alg = nullptr;
++  if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(
++          &alg, BCRYPT_AES_ALGORITHM, nullptr, 0)))
++    return false;
++
++  NTSTATUS status = BCryptSetProperty(
++      alg, BCRYPT_CHAINING_MODE,
++      reinterpret_cast<PUCHAR>(const_cast<wchar_t *>(BCRYPT_CHAIN_MODE_ECB)),
++      sizeof(BCRYPT_CHAIN_MODE_ECB), 0);
++  if (!BCRYPT_SUCCESS(status))
++  {
++    BCryptCloseAlgorithmProvider(alg, 0);
++    return false;
++  }
++
++  BCRYPT_KEY_HANDLE tweakHandle = nullptr;
++  BCRYPT_KEY_HANDLE dataHandle = nullptr;
++
++  status = BCryptGenerateSymmetricKey(
++      alg, &tweakHandle, nullptr, 0,
++      const_cast<PUCHAR>(tweakKey), 16, 0);
++  if (!BCRYPT_SUCCESS(status))
++  {
++    BCryptCloseAlgorithmProvider(alg, 0);
++    return false;
++  }
++
++  status = BCryptGenerateSymmetricKey(
++      alg, &dataHandle, nullptr, 0,
++      const_cast<PUCHAR>(dataKey), 16, 0);
++  if (!BCRYPT_SUCCESS(status))
++  {
++    BCryptDestroyKey(tweakHandle);
++    BCryptCloseAlgorithmProvider(alg, 0);
++    return false;
++  }
++
++  _alg = alg;
++  _tweakKeyHandle = tweakHandle;
++  _dataKeyHandle = dataHandle;
++  return true;
++}
++
++bool CPfsXtsContext::DecryptSectors(
++    const uint8_t *src,
++    uint8_t *dst,
++    size_t byteCount,
++    uint64_t startSector) const noexcept
++{
++  if (!_tweakKeyHandle || !_dataKeyHandle || (byteCount % kXtsSectorSize) != 0)
++    return false;
++
++  alignas(16) uint8_t tweaks[kXtsSectorSize];
++  const size_t sectorCount = byteCount / kXtsSectorSize;
++
++  for (size_t s = 0; s < sectorCount; ++s)
++  {
++    uint8_t tweakIn[16] = {};
++    const uint64_t currentSector = startSector + s;
++    std::memcpy(tweakIn, &currentSector, sizeof(currentSector));
++
++    uint8_t curTweak[16];
++    ULONG cbResult = 0;
++    NTSTATUS status = BCryptEncrypt(
++        static_cast<BCRYPT_KEY_HANDLE>(_tweakKeyHandle),
++        tweakIn, 16,
++        nullptr,
++        nullptr, 0,
++        curTweak, 16,
++        &cbResult,
++        0);
++    if (!BCRYPT_SUCCESS(status) || cbResult != 16)
++      return false;
++
++    const uint8_t *srcSector = src + s * kXtsSectorSize;
++    uint8_t *dstSector = dst + s * kXtsSectorSize;
++
++    for (size_t off = 0; off < kXtsSectorSize; off += 16)
++    {
++      std::memcpy(tweaks + off, curTweak, 16);
++      XorBlock16(dstSector + off, srcSector + off, curTweak);
++      XtsMult(curTweak);
++    }
++
++    status = BCryptDecrypt(
++        static_cast<BCRYPT_KEY_HANDLE>(_dataKeyHandle),
++        dstSector, kXtsSectorSize,
++        nullptr,
++        nullptr, 0,
++        dstSector, kXtsSectorSize,
++        &cbResult,
++        0);
++    if (!BCRYPT_SUCCESS(status) || cbResult != kXtsSectorSize)
++      return false;
++
++    for (size_t off = 0; off < kXtsSectorSize; off += 16)
++      XorBlock16(dstSector + off, dstSector + off, tweaks + off);
++  }
++
++  return true;
++}
++
++}} // namespace NArchive::NPS4PKG
+diff --git a/NanaZip.Core/Extensions/Ps4Pkg/Ps4PkgCrypto.h b/NanaZip.Core/Extensions/Ps4Pkg/Ps4PkgCrypto.h
+new file mode 100644
+index 00000000..cb0e4d79
+--- /dev/null
++++ b/NanaZip.Core/Extensions/Ps4Pkg/Ps4PkgCrypto.h
+@@ -0,0 +1,59 @@
++// Ps4PkgCrypto.h
++// Cryptographic primitives for PS4 FPKG extraction using Windows CNG and 7-Zip SHA-256/HMAC.
++
++#pragma once
++
++#include <array>
++#include <cstddef>
++#include <cstdint>
++
++namespace NArchive {
++namespace NPS4PKG {
++
++bool Rsa2048DecryptDk3(
++    const uint8_t ciphertext[256],
++    uint8_t outKey[32],
++    bool isDk3) noexcept;
++
++void IvKeyHash256(
++    const uint8_t input[64],
++    uint8_t outIvKey[32]) noexcept;
++
++bool Aes128CbcDecrypt(
++    const uint8_t ivKey[32],
++    const uint8_t *ciphertext,
++    uint8_t *plaintext,
++    size_t size) noexcept;
++
++void PfsGenCryptoKey(
++    const uint8_t ekpfs[32],
++    const uint8_t seed[16],
++    uint8_t outDataKey[16],
++    uint8_t outTweakKey[16]) noexcept;
++
++class CPfsXtsContext
++{
++public:
++  CPfsXtsContext() noexcept = default;
++  ~CPfsXtsContext() noexcept;
++
++  CPfsXtsContext(const CPfsXtsContext &) = delete;
++  CPfsXtsContext &operator=(const CPfsXtsContext &) = delete;
++
++  bool Init(const uint8_t dataKey[16], const uint8_t tweakKey[16]) noexcept;
++  void Reset() noexcept;
++
++  // src and dst may alias; byteCount must be a multiple of 0x1000.
++  bool DecryptSectors(
++      const uint8_t *src,
++      uint8_t *dst,
++      size_t byteCount,
++      uint64_t startSector) const noexcept;
++
++private:
++  void *_alg = nullptr;
++  void *_tweakKeyHandle = nullptr;
++  void *_dataKeyHandle = nullptr;
++};
++
++}} // namespace NArchive::NPS4PKG
+diff --git a/NanaZip.Core/Extensions/Ps4Pkg/Ps4PkgHandler.cpp b/NanaZip.Core/Extensions/Ps4Pkg/Ps4PkgHandler.cpp
+new file mode 100644
+index 00000000..345a74ac
+--- /dev/null
++++ b/NanaZip.Core/Extensions/Ps4Pkg/Ps4PkgHandler.cpp
+@@ -0,0 +1,865 @@
++// Ps4PkgHandler.cpp
++// Read-only archive handler for PlayStation 4 FPKG (.pkg) files.
++// Extraction algorithm adapted from shadPS4 Emulator Project v0.7.0 (GPL-2.0-or-later).
++
++#include "../../SevenZip/CPP/7zip/Archive/StdAfx.h"
++
++#include "../../SevenZip/CPP/Common/ComTry.h"
++#include "../../SevenZip/CPP/Common/MyCom.h"
++#include "../../SevenZip/CPP/Common/StringConvert.h"
++#include "../../SevenZip/CPP/Windows/PropVariant.h"
++#include "../../SevenZip/CPP/7zip/Archive/Common/ItemNameUtils.h"
++#include "../../SevenZip/CPP/7zip/Common/RegisterArc.h"
++#include "../../SevenZip/CPP/7zip/Common/StreamUtils.h"
++#include "../../SevenZip/CPP/7zip/Compress/ZlibDecoder.h"
++
++#include "Ps4PkgCrypto.h"
++#include "Ps4PkgTypes.h"
++
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <cstring>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++using namespace NWindows;
++
++namespace NArchive {
++namespace NPS4PKG {
++
++namespace {
++
++class CMemoryInStream final :
++  public ISequentialInStream,
++  public CMyUnknownImp
++{
++  Z7_IFACES_IMP_UNK_1(ISequentialInStream)
++  const Byte *_data = nullptr;
++  size_t _size = 0;
++  size_t _pos = 0;
++
++public:
++  void Init(const Byte *data, size_t size) noexcept
++  {
++    _data = data;
++    _size = size;
++    _pos = 0;
++  }
++};
++
++Z7_COM7F_IMF(CMemoryInStream::Read(void *data, UInt32 size, UInt32 *processedSize))
++{
++  if (processedSize)
++    *processedSize = 0;
++  if (!_data || _pos >= _size || size == 0)
++    return S_OK;
++  const size_t avail = _size - _pos;
++  const UInt32 toCopy = static_cast<UInt32>(std::min<size_t>(avail, size));
++  std::memcpy(data, _data + _pos, toCopy);
++  _pos += toCopy;
++  if (processedSize)
++    *processedSize = toCopy;
++  return S_OK;
++}
++
++class CMemoryOutStream final :
++  public ISequentialOutStream,
++  public CMyUnknownImp
++{
++  Z7_IFACES_IMP_UNK_1(ISequentialOutStream)
++  Byte *_data = nullptr;
++  size_t _capacity = 0;
++  size_t _pos = 0;
++
++public:
++  void Init(Byte *data, size_t capacity) noexcept
++  {
++    _data = data;
++    _capacity = capacity;
++    _pos = 0;
++  }
++  size_t GetWritten() const noexcept { return _pos; }
++};
++
++Z7_COM7F_IMF(CMemoryOutStream::Write(const void *data, UInt32 size, UInt32 *processedSize))
++{
++  if (processedSize)
++    *processedSize = 0;
++  if (!_data || size == 0)
++    return S_OK;
++  const size_t avail = (_pos < _capacity) ? (_capacity - _pos) : 0;
++  const UInt32 toCopy = static_cast<UInt32>(std::min<size_t>(avail, size));
++  if (toCopy > 0)
++  {
++    std::memcpy(_data + _pos, data, toCopy);
++    _pos += toCopy;
++  }
++  if (processedSize)
++    *processedSize = toCopy;
++  return S_OK;
++}
++
++struct CPkgItem
++{
++  enum class EKind : uint8_t
++  {
++    SysEntry,
++    PfsDir,
++    PfsFile,
++  };
++
++  std::string path;
++  uint64_t size = 0;
++  EKind kind = EKind::SysEntry;
++  uint32_t entryIndex = 0; // Index into _sysEntries or _inodes
++  bool decryptNp = false;
++};
++
++const Byte kArcProps[] =
++{
++  kpidPhySize,
++  kpidComment,
++};
++
++const Byte kProps[] =
++{
++  kpidPath,
++  kpidIsDir,
++  kpidSize,
++};
++
++bool DecompressPfscBlock(
++    NCompress::NZlib::CDecoder &zlibDecoder,
++    CMemoryInStream *inStream,
++    CMemoryOutStream *outStream,
++    const uint8_t *compressed,
++    size_t compressedSize,
++    uint8_t *decompressed,
++    size_t decompressedSize) noexcept
++{
++  if (compressedSize == decompressedSize)
++  {
++    std::memcpy(decompressed, compressed, decompressedSize);
++    return true;
++  }
++  if (compressedSize == 0 || compressedSize > decompressedSize)
++    return false;
++
++  std::memset(decompressed, 0, decompressedSize);
++  inStream->Init(compressed, compressedSize);
++  outStream->Init(decompressed, decompressedSize);
++  const UInt64 inSize = compressedSize;
++  const UInt64 outSize = decompressedSize;
++  const HRESULT hr = static_cast<ICompressCoder &>(zlibDecoder).Code(inStream, outStream, &inSize, &outSize, nullptr);
++  return SUCCEEDED(hr);
++}
++
++uint32_t FindPfscOffset(const uint8_t *pfsDecrypted, size_t size) noexcept
++{
++  for (size_t off = 0x20000; off + 4 <= size; off += kPfsBlockSize)
++  {
++    if (ReadU32LE(pfsDecrypted + off) == kPfscMagic)
++      return static_cast<uint32_t>(off);
++  }
++  return UINT32_MAX;
++}
++
++std::string SanitizeRelPath(std::string path)
++{
++  for (char &ch : path)
++  {
++    if (ch == '\\')
++      ch = '/';
++  }
++  while (!path.empty() && path.front() == '/')
++    path.erase(path.begin());
++  return path;
++}
++
++} // namespace
++
++Z7_CLASS_IMP_CHandler_IInArchive_0
++
++  CMyComPtr<IInStream> _stream;
++  uint64_t _archiveSize = 0;
++  uint64_t _pfsImageOffset = 0;
++  uint32_t _pfscOffset = 0;
++  std::string _titleId;
++  std::array<uint8_t, 32> _dk3 = {};
++  bool _hasDk3 = false;
++  CPfsXtsContext _xts;
++
++  std::vector<PkgEntry> _sysEntries;
++  std::vector<uint64_t> _sectorMap;
++  std::vector<PfsInode> _inodes;
++  std::vector<CPkgItem> _items;
++
++  void Clear() noexcept;
++  HRESULT ReadAt(uint64_t offset, void *data, size_t size, size_t *outRead = nullptr) const noexcept;
++  HRESULT ReadExactAt(uint64_t offset, void *data, size_t size) const noexcept;
++  HRESULT OpenImpl(IInStream *stream);
++  HRESULT ExtractSysEntry(const CPkgItem &item, ISequentialOutStream *outStream, uint64_t &completed, IArchiveExtractCallback *cb) const;
++  HRESULT ExtractPfsFile(
++      const CPkgItem &item,
++      ISequentialOutStream *outStream,
++      NCompress::NZlib::CDecoder &zlibDecoder,
++      CMemoryInStream *memIn,
++      CMemoryOutStream *memOut,
++      std::vector<uint8_t> &rawBuf,
++      std::vector<uint8_t> &decBuf,
++      uint64_t &completed,
++      IArchiveExtractCallback *cb) const;
++};
++
++IMP_IInArchive_Props
++IMP_IInArchive_ArcProps
++
++void CHandler::Clear() noexcept
++{
++  _stream.Release();
++  _archiveSize = 0;
++  _pfsImageOffset = 0;
++  _pfscOffset = 0;
++  _titleId.clear();
++  _dk3.fill(0);
++  _hasDk3 = false;
++  _xts.Reset();
++  _sysEntries.clear();
++  _sectorMap.clear();
++  _inodes.clear();
++  _items.clear();
++}
++
++HRESULT CHandler::ReadAt(uint64_t offset, void *data, size_t size, size_t *outRead) const noexcept
++{
++  if (outRead)
++    *outRead = 0;
++  if (!_stream)
++    return E_FAIL;
++  if (size == 0)
++    return S_OK;
++
++  UInt64 newPos = 0;
++  RINOK(_stream->Seek(static_cast<Int64>(offset), STREAM_SEEK_SET, &newPos));
++
++  size_t totalRead = 0;
++  Byte *dst = static_cast<Byte *>(data);
++  while (totalRead < size)
++  {
++    const UInt32 chunk = static_cast<UInt32>(
++        std::min<size_t>(size - totalRead, static_cast<size_t>(1u << 24)));
++    UInt32 processed = 0;
++    RINOK(_stream->Read(dst + totalRead, chunk, &processed));
++    if (processed == 0)
++      break;
++    totalRead += processed;
++  }
++
++  if (outRead)
++    *outRead = totalRead;
++  return S_OK;
++}
++
++HRESULT CHandler::ReadExactAt(uint64_t offset, void *data, size_t size) const noexcept
++{
++  size_t got = 0;
++  RINOK(ReadAt(offset, data, size, &got));
++  return (got == size) ? S_OK : S_FALSE;
++}
++
++HRESULT CHandler::OpenImpl(IInStream *stream)
++{
++  UInt64 fileSize = 0;
++  RINOK(stream->Seek(0, STREAM_SEEK_END, &fileSize));
++  if (fileSize < 0x1000)
++    return S_FALSE;
++
++  _stream = stream;
++  _archiveSize = fileSize;
++
++  std::array<uint8_t, 0x1000> hdr = {};
++  RINOK(ReadExactAt(0, hdr.data(), hdr.size()));
++
++  const uint32_t magic = ReadU32BE(hdr.data() + 0x00);
++  if (magic != kPkgMagic)
++    return S_FALSE;
++
++  const uint32_t tableCount = ReadU32BE(hdr.data() + 0x10);
++  const uint32_t tableOffset = ReadU32BE(hdr.data() + 0x18);
++  const uint64_t contentOffset = ReadU64BE(hdr.data() + 0x30);
++  const uint64_t contentSize = ReadU64BE(hdr.data() + 0x38);
++  const uint64_t pfsImageOffset = ReadU64BE(hdr.data() + 0x410);
++  const uint64_t pkgSize = ReadU64BE(hdr.data() + 0x428);
++  const uint32_t pfsCacheSize = ReadU32BE(hdr.data() + 0x434);
++
++  if (pkgSize > fileSize)
++    return S_FALSE;
++  if (contentOffset + contentSize > pkgSize)
++    return S_FALSE;
++  if (tableCount > 0x10000)
++    return S_FALSE;
++  if (static_cast<uint64_t>(tableOffset) + static_cast<uint64_t>(tableCount) * 32u > fileSize)
++    return S_FALSE;
++
++  // Title ID is 9 chars starting at offset 0x47 inside pkg_content_id (0x40).
++  _titleId.assign(reinterpret_cast<const char *>(hdr.data() + 0x47), 9);
++  _pfsImageOffset = pfsImageOffset;
++
++  // Read PKG entry table in one shot.
++  std::vector<uint8_t> tableBuf(static_cast<size_t>(tableCount) * 32u);
++  if (!tableBuf.empty())
++    RINOK(ReadExactAt(tableOffset, tableBuf.data(), tableBuf.size()));
++
++  _sysEntries.reserve(tableCount);
++  _items.reserve(tableCount + 128);
++
++  std::array<uint8_t, 32> ekpfsKey = {};
++  bool hasEkpfs = false;
++  uint32_t imgKeyIndex = UINT32_MAX;
++
++  for (uint32_t i = 0; i < tableCount; ++i)
++  {
++    const uint8_t *raw = tableBuf.data() + static_cast<size_t>(i) * 32u;
++    PkgEntry entry;
++    entry.id = ReadU32BE(raw + 0x00);
++    entry.filename_offset = ReadU32BE(raw + 0x04);
++    entry.flags1 = ReadU32BE(raw + 0x08);
++    entry.flags2 = ReadU32BE(raw + 0x0C);
++    entry.offset = ReadU32BE(raw + 0x10);
++    entry.size = ReadU32BE(raw + 0x14);
++    std::memcpy(entry.raw, raw, 32);
++
++    if (static_cast<uint64_t>(entry.offset) + entry.size > fileSize)
++      continue;
++
++    const uint32_t idx = static_cast<uint32_t>(_sysEntries.size());
++    _sysEntries.push_back(entry);
++
++    if (entry.id == 0x0010 && entry.size >= 0x20 + 7 * 0x20 + 4 * 0x100)
++    {
++      uint8_t key3[256];
++      const uint64_t key3Off = static_cast<uint64_t>(entry.offset) + 0x20 + 7 * 0x20 + 3 * 0x100;
++      if (ReadExactAt(key3Off, key3, sizeof(key3)) == S_OK)
++        _hasDk3 = Rsa2048DecryptDk3(key3, _dk3.data(), true);
++    }
++    else if (entry.id == 0x0020 && entry.size >= 256)
++    {
++      imgKeyIndex = idx;
++    }
++
++    const std::string_view entryName = GetEntryNameByType(entry.id);
++    CPkgItem item;
++    item.kind = CPkgItem::EKind::SysEntry;
++    item.entryIndex = idx;
++    item.size = entry.size;
++    item.decryptNp = (entry.id == 0x400 || entry.id == 0x401 ||
++                      entry.id == 0x402 || entry.id == 0x403);
++    if (!entryName.empty())
++      item.path = std::string("sce_sys/") + std::string(entryName);
++    else
++      item.path = std::string("sce_sys/") + std::to_string(entry.id);
++    _items.push_back(std::move(item));
++  }
++
++  // Decrypt image key -> ekpfsKey once dk3 is available.
++  if (_hasDk3 && imgKeyIndex != UINT32_MAX)
++  {
++    const PkgEntry &imgEntry = _sysEntries[imgKeyIndex];
++    uint8_t imgKeyData[256];
++    if (ReadExactAt(imgEntry.offset, imgKeyData, sizeof(imgKeyData)) == S_OK)
++    {
++      uint8_t concat[64];
++      std::memcpy(concat, imgEntry.raw, 32);
++      std::memcpy(concat + 32, _dk3.data(), 32);
++
++      uint8_t ivKey[32];
++      IvKeyHash256(concat, ivKey);
++
++      uint8_t imgKeyDec[256];
++      if (Aes128CbcDecrypt(ivKey, imgKeyData, imgKeyDec, sizeof(imgKeyData)))
++        hasEkpfs = Rsa2048DecryptDk3(imgKeyDec, ekpfsKey.data(), false);
++    }
++  }
++
++  // Parse PFS metadata (instant listing: only cache header + inode/dirent blocks).
++  if (hasEkpfs && pfsCacheSize != 0 && pfsImageOffset + 0x380 <= fileSize)
++  {
++    uint8_t seed[16];
++    RINOK(ReadExactAt(pfsImageOffset + 0x370, seed, sizeof(seed)));
++
++    uint8_t dataKey[16];
++    uint8_t tweakKey[16];
++    PfsGenCryptoKey(ekpfsKey.data(), seed, dataKey, tweakKey);
++
++    if (!_xts.Init(dataKey, tweakKey))
++      return S_OK; // Still allow extracting sce_sys/.
++
++    uint64_t readLen = static_cast<uint64_t>(pfsCacheSize) * 2u;
++    const uint64_t maxAvail = fileSize - pfsImageOffset;
++    if (readLen > maxAvail)
++      readLen = maxAvail;
++    readLen &= ~static_cast<uint64_t>(kXtsSectorSize - 1);
++    if (readLen < 0x20000 + kXtsSectorSize)
++      return S_OK;
++
++    std::vector<uint8_t> pfsBuf(static_cast<size_t>(readLen));
++    RINOK(ReadExactAt(pfsImageOffset, pfsBuf.data(), pfsBuf.size()));
++
++    if (!_xts.DecryptSectors(pfsBuf.data(), pfsBuf.data(), pfsBuf.size(), 0))
++      return S_OK;
++
++    const uint32_t pfscOffset = FindPfscOffset(pfsBuf.data(), pfsBuf.size());
++    if (pfscOffset == UINT32_MAX || static_cast<size_t>(pfscOffset) + 0x30 > pfsBuf.size())
++      return S_OK;
++
++    _pfscOffset = pfscOffset;
++    const uint8_t *pfsc = pfsBuf.data() + pfscOffset;
++    const size_t pfscAvail = pfsBuf.size() - pfscOffset;
++
++    const int64_t blockSz2 = ReadS64LE(pfsc + 0x10);
++    const int64_t blockOffsets = ReadS64LE(pfsc + 0x18);
++    const int64_t dataLength = ReadS64LE(pfsc + 0x28);
++    if (blockSz2 <= 0 || blockOffsets < 0 || dataLength <= 0)
++      return S_OK;
++
++    const uint64_t numBlocks = static_cast<uint64_t>(dataLength / blockSz2);
++    if (numBlocks == 0 ||
++        static_cast<uint64_t>(blockOffsets) + (numBlocks + 1) * 8u > pfscAvail)
++      return S_OK;
++
++    _sectorMap.resize(static_cast<size_t>(numBlocks + 1));
++    for (size_t i = 0; i <= numBlocks; ++i)
++      _sectorMap[i] = ReadU64LE(pfsc + static_cast<size_t>(blockOffsets) + i * 8u);
++
++    CMyComPtr2<ISequentialInStream, CMemoryInStream> memIn;
++    CMyComPtr2<ISequentialOutStream, CMemoryOutStream> memOut;
++    memIn.Create_if_Empty();
++    memOut.Create_if_Empty();
++    NCompress::NZlib::CDecoder zlibDecoder;
++    zlibDecoder.IsAdlerOptional = true;
++
++    std::vector<uint8_t> decomp(kPfsBlockSize);
++    uint32_t ndinode = 0;
++    uint32_t occupiedBlocks = 0;
++    uint32_t ndinodeCounter = 0;
++    bool urootReached = false;
++    bool dinodeReached = false;
++    bool endReached = false;
++
++    std::unordered_map<uint32_t, std::string> inodePaths;
++    std::string currentDir;
++
++    for (uint64_t i = 0; i < numBlocks && !endReached; ++i)
++    {
++      const uint64_t sectorOffset = _sectorMap[static_cast<size_t>(i)];
++      const uint64_t nextOffset = _sectorMap[static_cast<size_t>(i + 1)];
++      if (nextOffset < sectorOffset || nextOffset > pfscAvail)
++        break;
++      const size_t sectorSize = static_cast<size_t>(nextOffset - sectorOffset);
++
++      if (!DecompressPfscBlock(
++              zlibDecoder, memIn.ClsPtr(), memOut.ClsPtr(),
++              pfsc + sectorOffset, sectorSize,
++              decomp.data(), decomp.size()))
++        break;
++
++      if (i == 0)
++      {
++        ndinode = ReadU32LE(decomp.data() + 0x30);
++        occupiedBlocks = (ndinode * kInodeSize + kPfsBlockSize - 1) / kPfsBlockSize;
++        continue;
++      }
++
++      if (i >= 1 && i <= occupiedBlocks)
++      {
++        for (size_t p = 0; p + kInodeSize <= kPfsBlockSize; p += kInodeSize)
++        {
++          PfsInode node;
++          node.mode = ReadU16LE(decomp.data() + p + 0x00);
++          if (node.mode == 0)
++            break;
++          node.nlink = ReadU16LE(decomp.data() + p + 0x02);
++          node.flags = ReadU32LE(decomp.data() + p + 0x04);
++          node.size = ReadS64LE(decomp.data() + p + 0x08);
++          node.blocks = ReadU32LE(decomp.data() + p + 0x60);
++          node.loc = ReadU32LE(decomp.data() + p + 0x64);
++          _inodes.push_back(node);
++        }
++        continue;
++      }
++
++      if (!urootReached && !dinodeReached)
++      {
++        if (std::memcmp(decomp.data() + 0x10, "flat_path_table", 15) == 0)
++          urootReached = true;
++      }
++
++      if (urootReached)
++      {
++        for (size_t off = 0; off + 0x10 <= kPfsBlockSize; )
++        {
++          const uint32_t ino = ReadU32LE(decomp.data() + off + 0x00);
++          const uint32_t entSize = ReadU32LE(decomp.data() + off + 0x0C);
++          if (ino == 0)
++          {
++            // Flat predictable root: empty prefix so files live directly at archive root.
++            inodePaths[ndinodeCounter] = "";
++            urootReached = false;
++            break;
++          }
++          if (entSize == 0 || off + entSize > kPfsBlockSize)
++            break;
++          ++ndinodeCounter;
++          off += entSize;
++        }
++        continue;
++      }
++
++      if (!dinodeReached)
++      {
++        if (decomp[0x10] == '.' && decomp[0x28] == '.' && decomp[0x29] == '.')
++          dinodeReached = true;
++      }
++
++      if (dinodeReached)
++      {
++        for (size_t off = 0; off + 0x10 <= kPfsBlockSize; )
++        {
++          const uint32_t ino = ReadU32LE(decomp.data() + off + 0x00);
++          if (ino == 0)
++            break;
++          const uint32_t type = ReadU32LE(decomp.data() + off + 0x04);
++          const uint32_t nameLen = ReadU32LE(decomp.data() + off + 0x08);
++          const uint32_t entSize = ReadU32LE(decomp.data() + off + 0x0C);
++          if (entSize == 0 || off + entSize > kPfsBlockSize || 0x10 + nameLen > entSize)
++            break;
++
++          const std::string name(
++              reinterpret_cast<const char *>(decomp.data() + off + 0x10),
++              nameLen);
++
++          if (type == kPfsTypeCurrentDir)
++          {
++            const auto it = inodePaths.find(ino);
++            currentDir = (it != inodePaths.end()) ? it->second : "";
++          }
++          else if (type == kPfsTypeFile || type == kPfsTypeDir)
++          {
++            std::string relPath = currentDir.empty() ? name : (currentDir + "/" + name);
++            relPath = SanitizeRelPath(std::move(relPath));
++            inodePaths[ino] = relPath;
++
++            if (ino < _inodes.size())
++            {
++              CPkgItem item;
++              item.path = std::move(relPath);
++              item.kind = (type == kPfsTypeDir) ? CPkgItem::EKind::PfsDir : CPkgItem::EKind::PfsFile;
++              item.entryIndex = ino;
++              item.size = (type == kPfsTypeFile && _inodes[ino].size > 0)
++                  ? static_cast<uint64_t>(_inodes[ino].size)
++                  : 0;
++              _items.push_back(std::move(item));
++            }
++
++            ++ndinodeCounter;
++            if (ndinode > 0 && (ndinodeCounter + 1) >= ndinode)
++            {
++              endReached = true;
++              break;
++            }
++          }
++
++          off += entSize;
++        }
++      }
++    }
++  }
++
++  return S_OK;
++}
++
++HRESULT CHandler::ExtractSysEntry(
++    const CPkgItem &item,
++    ISequentialOutStream *outStream,
++    uint64_t &completed,
++    IArchiveExtractCallback *cb) const
++{
++  const PkgEntry &entry = _sysEntries[item.entryIndex];
++  if (entry.size == 0)
++    return S_OK;
++
++  if (item.decryptNp && _hasDk3)
++  {
++    std::vector<uint8_t> buf(entry.size);
++    RINOK(ReadExactAt(entry.offset, buf.data(), buf.size()));
++
++    uint8_t concat[64];
++    std::memcpy(concat, entry.raw, 32);
++    std::memcpy(concat + 32, _dk3.data(), 32);
++    uint8_t ivKey[32];
++    IvKeyHash256(concat, ivKey);
++    Aes128CbcDecrypt(ivKey, buf.data(), buf.data(), buf.size());
++
++    if (outStream)
++      RINOK(WriteStream(outStream, buf.data(), buf.size()));
++    completed += buf.size();
++    return cb->SetCompleted(&completed);
++  }
++
++  // Stream unencrypted sce_sys/ entries in 64 KiB chunks.
++  uint8_t buf[kPfsBlockSize];
++  uint64_t remaining = entry.size;
++  uint64_t offset = entry.offset;
++  while (remaining > 0)
++  {
++    const size_t chunk = static_cast<size_t>(std::min<uint64_t>(remaining, sizeof(buf)));
++    RINOK(ReadExactAt(offset, buf, chunk));
++    if (outStream)
++      RINOK(WriteStream(outStream, buf, chunk));
++    offset += chunk;
++    remaining -= chunk;
++    completed += chunk;
++    RINOK(cb->SetCompleted(&completed));
++  }
++  return S_OK;
++}
++
++HRESULT CHandler::ExtractPfsFile(
++    const CPkgItem &item,
++    ISequentialOutStream *outStream,
++    NCompress::NZlib::CDecoder &zlibDecoder,
++    CMemoryInStream *memIn,
++    CMemoryOutStream *memOut,
++    std::vector<uint8_t> &rawBuf,
++    std::vector<uint8_t> &decBuf,
++    uint64_t &completed,
++    IArchiveExtractCallback *cb) const
++{
++  const PfsInode &inode = _inodes[item.entryIndex];
++  if (inode.size <= 0 || inode.blocks == 0)
++    return S_OK;
++
++  uint64_t remaining = static_cast<uint64_t>(inode.size);
++  decBuf.resize(kPfsBlockSize);
++
++  for (uint32_t j = 0; j < inode.blocks && remaining > 0; ++j)
++  {
++    const size_t mapIdx = static_cast<size_t>(inode.loc) + j;
++    if (mapIdx + 1 >= _sectorMap.size())
++      return S_FALSE;
++
++    const uint64_t sectorOffset = _sectorMap[mapIdx];
++    const uint64_t nextOffset = _sectorMap[mapIdx + 1];
++    if (nextOffset < sectorOffset)
++      return S_FALSE;
++    const size_t sectorSize = static_cast<size_t>(nextOffset - sectorOffset);
++    if (sectorSize > kPfsBlockSize)
++      return S_FALSE;
++
++    const uint64_t pfsRelOffset = static_cast<uint64_t>(_pfscOffset) + sectorOffset;
++    const uint64_t alignedPfsOffset = pfsRelOffset & ~static_cast<uint64_t>(kXtsSectorSize - 1);
++    const size_t leadingBytes = static_cast<size_t>(pfsRelOffset - alignedPfsOffset);
++    const size_t readSize = (leadingBytes + sectorSize + kXtsSectorSize - 1) &
++                            ~static_cast<size_t>(kXtsSectorSize - 1);
++    const uint64_t startSector = alignedPfsOffset / kXtsSectorSize;
++
++    rawBuf.resize(readSize);
++    size_t got = 0;
++    RINOK(ReadAt(_pfsImageOffset + alignedPfsOffset, rawBuf.data(), readSize, &got));
++    if (got < leadingBytes + sectorSize)
++      return S_FALSE;
++    if (got < readSize)
++      std::memset(rawBuf.data() + got, 0, readSize - got);
++
++    if (!_xts.DecryptSectors(rawBuf.data(), rawBuf.data(), readSize, startSector))
++      return E_FAIL;
++
++    if (!DecompressPfscBlock(
++            zlibDecoder, memIn, memOut,
++            rawBuf.data() + leadingBytes, sectorSize,
++            decBuf.data(), kPfsBlockSize))
++      return S_FALSE;
++
++    const size_t toWrite = static_cast<size_t>(std::min<uint64_t>(remaining, kPfsBlockSize));
++    if (outStream)
++      RINOK(WriteStream(outStream, decBuf.data(), toWrite));
++
++    remaining -= toWrite;
++    completed += toWrite;
++    RINOK(cb->SetCompleted(&completed));
++  }
++
++  return S_OK;
++}
++
++Z7_COM7F_IMF(CHandler::Open(
++    IInStream *stream,
++    const UInt64 * /*maxCheckStartPosition*/,
++    IArchiveOpenCallback * /*openArchiveCallback*/))
++{
++  COM_TRY_BEGIN
++  Clear();
++  const HRESULT hr = OpenImpl(stream);
++  if (hr != S_OK)
++    Clear();
++  return hr;
++  COM_TRY_END
++}
++
++Z7_COM7F_IMF(CHandler::Close())
++{
++  COM_TRY_BEGIN
++  Clear();
++  return S_OK;
++  COM_TRY_END
++}
++
++Z7_COM7F_IMF(CHandler::GetNumberOfItems(UInt32 *numItems))
++{
++  *numItems = static_cast<UInt32>(_items.size());
++  return S_OK;
++}
++
++Z7_COM7F_IMF(CHandler::GetArchiveProperty(PROPID propID, PROPVARIANT *value))
++{
++  COM_TRY_BEGIN
++  NCOM::CPropVariant prop;
++  switch (propID)
++  {
++    case kpidPhySize:
++      prop = _archiveSize;
++      break;
++    case kpidComment:
++      if (!_titleId.empty())
++        prop = _titleId.c_str();
++      break;
++    default:
++      break;
++  }
++  prop.Detach(value);
++  return S_OK;
++  COM_TRY_END
++}
++
++Z7_COM7F_IMF(CHandler::GetProperty(UInt32 index, PROPID propID, PROPVARIANT *value))
++{
++  COM_TRY_BEGIN
++  NCOM::CPropVariant prop;
++  if (index >= _items.size())
++    return E_INVALIDARG;
++
++  const CPkgItem &item = _items[index];
++  switch (propID)
++  {
++    case kpidPath:
++      prop = NItemName::GetOsPath(MultiByteToUnicodeString(item.path.c_str(), CP_UTF8));
++      break;
++    case kpidIsDir:
++      prop = (item.kind == CPkgItem::EKind::PfsDir);
++      break;
++    case kpidSize:
++      if (item.kind != CPkgItem::EKind::PfsDir)
++        prop = item.size;
++      break;
++    default:
++      break;
++  }
++  prop.Detach(value);
++  return S_OK;
++  COM_TRY_END
++}
++
++Z7_COM7F_IMF(CHandler::Extract(
++    const UInt32 *indices,
++    UInt32 numItems,
++    Int32 testMode,
++    IArchiveExtractCallback *extractCallback))
++{
++  COM_TRY_BEGIN
++  const bool allFilesMode = (numItems == static_cast<UInt32>(static_cast<Int32>(-1)));
++  if (allFilesMode)
++    numItems = static_cast<UInt32>(_items.size());
++  if (numItems == 0)
++    return S_OK;
++
++  UInt64 totalSize = 0;
++  for (UInt32 i = 0; i < numItems; ++i)
++  {
++    const UInt32 idx = allFilesMode ? i : indices[i];
++    if (idx < _items.size() && _items[idx].kind != CPkgItem::EKind::PfsDir)
++      totalSize += _items[idx].size;
++  }
++  RINOK(extractCallback->SetTotal(totalSize));
++
++  CMyComPtr2<ISequentialInStream, CMemoryInStream> memIn;
++  CMyComPtr2<ISequentialOutStream, CMemoryOutStream> memOut;
++  memIn.Create_if_Empty();
++  memOut.Create_if_Empty();
++  NCompress::NZlib::CDecoder zlibDecoder;
++  zlibDecoder.IsAdlerOptional = true;
++
++  std::vector<uint8_t> rawBuf;
++  std::vector<uint8_t> decBuf;
++  uint64_t completed = 0;
++
++  for (UInt32 i = 0; i < numItems; ++i)
++  {
++    const UInt32 idx = allFilesMode ? i : indices[i];
++    if (idx >= _items.size())
++      return E_INVALIDARG;
++
++    const CPkgItem &item = _items[idx];
++    const Int32 askMode = testMode ? NExtract::NAskMode::kTest : NExtract::NAskMode::kExtract;
++
++    CMyComPtr<ISequentialOutStream> outStream;
++    RINOK(extractCallback->GetStream(idx, &outStream, askMode));
++    if (!testMode && !outStream && item.kind != CPkgItem::EKind::PfsDir)
++      continue;
++
++    RINOK(extractCallback->PrepareOperation(askMode));
++
++    HRESULT opRes = S_OK;
++    if (item.kind == CPkgItem::EKind::SysEntry)
++    {
++      const HRESULT hr = ExtractSysEntry(item, testMode ? nullptr : outStream, completed, extractCallback);
++      if (hr == E_ABORT)
++        return E_ABORT;
++      opRes = SUCCEEDED(hr) ? (hr == S_OK ? NExtract::NOperationResult::kOK : NExtract::NOperationResult::kDataError)
++                            : NExtract::NOperationResult::kDataError;
++    }
++    else if (item.kind == CPkgItem::EKind::PfsFile)
++    {
++      const HRESULT hr = ExtractPfsFile(
++          item, testMode ? nullptr : outStream,
++          zlibDecoder, memIn.ClsPtr(), memOut.ClsPtr(), rawBuf, decBuf,
++          completed, extractCallback);
++      if (hr == E_ABORT)
++        return E_ABORT;
++      opRes = SUCCEEDED(hr) ? (hr == S_OK ? NExtract::NOperationResult::kOK : NExtract::NOperationResult::kDataError)
++                            : NExtract::NOperationResult::kDataError;
++    }
++    else
++    {
++      opRes = NExtract::NOperationResult::kOK;
++    }
++
++    outStream.Release();
++    RINOK(extractCallback->SetOperationResult(opRes));
++  }
++
++  return S_OK;
++  COM_TRY_END
++}
++
++static const Byte k_Signature[] = { 0x7F, 'C', 'N', 'T' };
++
++REGISTER_ARC_I(
++  "ps4pkg", "pkg", NULL, 0x21,
++  k_Signature,
++  0,
++  0,
++  NULL)
++
++}} // namespace NArchive::NPS4PKG
+diff --git a/NanaZip.Core/Extensions/Ps4Pkg/Ps4PkgKeys.h b/NanaZip.Core/Extensions/Ps4Pkg/Ps4PkgKeys.h
+new file mode 100644
+index 00000000..54089490
+--- /dev/null
++++ b/NanaZip.Core/Extensions/Ps4Pkg/Ps4PkgKeys.h
+@@ -0,0 +1,232 @@
++// Ps4PkgKeys.h
++// Embedded FPKG RSA-2048 keysets adapted from shadPS4 Emulator Project (GPL-2.0-or-later) keys.h
++#pragma once
++#include <cstdint>
++
++namespace NArchive {
++namespace NPS4PKG {
++
++struct Rsa2048Keyset {
++  const uint8_t *publicExponent;
++  size_t publicExponentSize;
++  const uint8_t *modulus;
++  size_t modulusSize;
++  const uint8_t *prime1;
++  size_t prime1Size;
++  const uint8_t *prime2;
++  size_t prime2Size;
++  const uint8_t *exponent1;
++  size_t exponent1Size;
++  const uint8_t *exponent2;
++  size_t exponent2Size;
++  const uint8_t *coefficient;
++  size_t coefficientSize;
++  const uint8_t *privateExponent;
++  size_t privateExponentSize;
++};
++
++namespace FakeKeysetData {
++inline constexpr uint8_t PublicExponent[4] = {
++  0x00, 0x01, 0x00, 0x01,
++};
++inline constexpr uint8_t Modulus[256] = {
++  0xC6, 0xCF, 0x71, 0xE7, 0xE5, 0x9A, 0xF0, 0xD1, 0x2A, 0x2C, 0x45, 0x8B, 0xF9, 0x2A, 0x0E, 0xC1,
++  0x43, 0x05, 0x8B, 0xC3, 0x71, 0x17, 0x80, 0x1D, 0xCD, 0x49, 0x7D, 0xDE, 0x35, 0x9D, 0x25, 0x9B,
++  0xA0, 0xD7, 0xA0, 0xF2, 0x7D, 0x6C, 0x08, 0x7E, 0xAA, 0x55, 0x02, 0x68, 0x2B, 0x23, 0xC6, 0x44,
++  0xB8, 0x44, 0x18, 0xEB, 0x56, 0xCF, 0x16, 0xA2, 0x48, 0x03, 0xC9, 0xE7, 0x4F, 0x87, 0xEB, 0x3D,
++  0x30, 0xC3, 0x15, 0x88, 0xBF, 0x20, 0xE7, 0x9D, 0xFF, 0x77, 0x0C, 0xDE, 0x1D, 0x24, 0x1E, 0x63,
++  0xA9, 0x4F, 0x8A, 0xBF, 0x5B, 0xBE, 0x60, 0x19, 0x68, 0x33, 0x3B, 0xFC, 0xED, 0x9F, 0x47, 0x4E,
++  0x5F, 0xF8, 0xEA, 0xCB, 0x3D, 0x00, 0xBD, 0x67, 0x01, 0xF9, 0x2C, 0x6D, 0xC6, 0xAC, 0x13, 0x64,
++  0xE7, 0x67, 0x14, 0xF3, 0xDC, 0x52, 0x69, 0x6A, 0xB9, 0x83, 0x2C, 0x42, 0x30, 0x13, 0x1B, 0xB2,
++  0xD8, 0xA5, 0x02, 0x0D, 0x79, 0xED, 0x96, 0xB1, 0x0D, 0xF8, 0xCC, 0x0C, 0xDF, 0x81, 0x95, 0x4F,
++  0x03, 0x58, 0x09, 0x57, 0x0E, 0x80, 0x69, 0x2E, 0xFE, 0xFF, 0x52, 0x77, 0xEA, 0x75, 0x28, 0xA8,
++  0xFB, 0xC9, 0xBE, 0xBF, 0x9F, 0xBB, 0xB7, 0x79, 0x8E, 0x18, 0x05, 0xE1, 0x80, 0xBD, 0x50, 0x34,
++  0x94, 0x81, 0xD3, 0x53, 0xC2, 0x69, 0xA2, 0xD2, 0x4C, 0xCF, 0x6C, 0xF4, 0x57, 0x2C, 0x10, 0x4A,
++  0x3F, 0xFB, 0x22, 0xFD, 0x8B, 0x97, 0xE2, 0xC9, 0x5B, 0xA6, 0x2B, 0xCD, 0xD6, 0x1B, 0x6B, 0xDB,
++  0x68, 0x7F, 0x4B, 0xC2, 0xA0, 0x50, 0x34, 0xC0, 0x05, 0xE5, 0x8D, 0xEF, 0x24, 0x67, 0xFF, 0x93,
++  0x40, 0xCF, 0x2D, 0x62, 0xA2, 0xA0, 0x50, 0xB1, 0xF1, 0x3A, 0xA8, 0x3D, 0xFD, 0x80, 0xD1, 0xF9,
++  0xB8, 0x05, 0x22, 0xAF, 0xC8, 0x35, 0x45, 0x90, 0x58, 0x8E, 0xE3, 0x3A, 0x7C, 0xBD, 0x3E, 0x27,
++};
++inline constexpr uint8_t Prime1[128] = {
++  0xFE, 0xF6, 0xBF, 0x1D, 0x69, 0xAB, 0x16, 0x25, 0x08, 0x47, 0x55, 0x6B, 0x86, 0xE4, 0x35, 0x88,
++  0x72, 0x2A, 0xB1, 0x3D, 0xF8, 0xB6, 0x44, 0xCA, 0xB3, 0xAB, 0x19, 0xD1, 0x04, 0x24, 0x28, 0x0A,
++  0x74, 0x55, 0xB8, 0x15, 0x45, 0x09, 0xCC, 0x13, 0x1C, 0xF2, 0xBA, 0x37, 0xA9, 0x03, 0x90, 0x8F,
++  0x02, 0x10, 0xFF, 0x25, 0x79, 0x86, 0xCC, 0x18, 0x50, 0x9A, 0x10, 0x5F, 0x5B, 0x4C, 0x1C, 0x4E,
++  0xB0, 0xA7, 0xE3, 0x59, 0xB1, 0x2D, 0xA0, 0xC6, 0xB0, 0x20, 0x2C, 0x21, 0x33, 0x12, 0xB3, 0xAF,
++  0x72, 0x34, 0x83, 0xCD, 0x52, 0x2F, 0xAF, 0x0F, 0x20, 0x5A, 0x1B, 0xC0, 0xE2, 0xA3, 0x76, 0x34,
++  0x0F, 0xD7, 0xFC, 0xC1, 0x41, 0xC9, 0xF9, 0x79, 0x40, 0x17, 0x42, 0x21, 0x3E, 0x9D, 0xFD, 0xC7,
++  0xC1, 0x50, 0xDE, 0x44, 0x5A, 0xC9, 0x31, 0x89, 0x6A, 0x78, 0x05, 0xBE, 0x65, 0xB4, 0xE8, 0x2D,
++};
++inline constexpr uint8_t Prime2[128] = {
++  0xC7, 0x9E, 0x47, 0x58, 0x00, 0x7D, 0x62, 0x82, 0xB0, 0xD2, 0x22, 0x81, 0xD4, 0xA8, 0x97, 0x1B,
++  0x79, 0x0C, 0x3A, 0xB0, 0xD7, 0xC9, 0x30, 0xE3, 0xC3, 0x53, 0x8E, 0x57, 0xEF, 0xF0, 0x9B, 0x9F,
++  0xB3, 0x90, 0x52, 0xC6, 0x94, 0x22, 0x36, 0xAA, 0xE6, 0x4A, 0x5F, 0x72, 0x1D, 0x70, 0xE8, 0x76,
++  0x58, 0xC8, 0xB2, 0x91, 0xCE, 0x9C, 0xC3, 0xE9, 0x09, 0x7F, 0x2E, 0x47, 0x97, 0xCC, 0x90, 0x39,
++  0x15, 0x35, 0x31, 0xDE, 0x1F, 0x0C, 0x8C, 0x0D, 0xC1, 0xC2, 0x92, 0xBE, 0x97, 0xBF, 0x2F, 0x91,
++  0xA1, 0x8C, 0x7D, 0x50, 0xA8, 0x21, 0x2F, 0xD7, 0xA2, 0x9A, 0x7E, 0xB5, 0xA7, 0x2A, 0x90, 0x02,
++  0xD9, 0xF3, 0x3D, 0xD1, 0xEB, 0xB8, 0xE0, 0x5A, 0x79, 0x9E, 0x7D, 0x8D, 0xCA, 0x18, 0x6D, 0xBD,
++  0x9E, 0xA1, 0x80, 0x28, 0x6B, 0x2A, 0xFE, 0x51, 0x24, 0x9B, 0x6F, 0x4D, 0x84, 0x77, 0x80, 0x23,
++};
++inline constexpr uint8_t Exponent1[128] = {
++  0x6D, 0x48, 0xE0, 0x54, 0x40, 0x25, 0xC8, 0x41, 0x29, 0x52, 0x42, 0x27, 0xEB, 0xD2, 0xC7, 0xAB,
++  0x6B, 0x9C, 0x27, 0x0A, 0xB4, 0x1F, 0x94, 0x4E, 0xFA, 0x42, 0x1D, 0xB7, 0xBC, 0xB9, 0xAE, 0xBC,
++  0x04, 0x6F, 0x75, 0x8F, 0x10, 0x5F, 0x89, 0xAC, 0xAB, 0x9C, 0xD2, 0xFA, 0xE6, 0xA4, 0x13, 0x83,
++  0x68, 0xD4, 0x56, 0x38, 0xFE, 0xE5, 0x2B, 0x78, 0x44, 0x9C, 0x34, 0xE6, 0x5A, 0xA0, 0xBE, 0x05,
++  0x70, 0xAD, 0x15, 0xC3, 0x2D, 0x31, 0xAC, 0x97, 0x5D, 0x88, 0xFC, 0xC1, 0x62, 0x3D, 0xE2, 0xED,
++  0x11, 0xDB, 0xB6, 0x9E, 0xFC, 0x5A, 0x5A, 0x03, 0xF6, 0xCF, 0x08, 0xD4, 0x5D, 0x90, 0xC9, 0x2A,
++  0xB9, 0x9B, 0xCF, 0xC8, 0x1A, 0x65, 0xF3, 0x5B, 0xE8, 0x7F, 0xCF, 0xA5, 0xA6, 0x4C, 0x5C, 0x2A,
++  0x12, 0x0F, 0x92, 0xA5, 0xE3, 0xF0, 0x17, 0x1E, 0x9A, 0x97, 0x45, 0x86, 0xFD, 0xDB, 0x54, 0x25,
++};
++inline constexpr uint8_t Exponent2[128] = {
++  0x2A, 0x51, 0xCE, 0x02, 0x44, 0x28, 0x50, 0xE8, 0x30, 0x20, 0x7C, 0x9C, 0x55, 0xBF, 0x60, 0x39,
++  0xBC, 0xD1, 0xF0, 0xE7, 0x68, 0xF8, 0x08, 0x5B, 0x61, 0x1F, 0xA7, 0xBF, 0xD0, 0xE8, 0x8B, 0xB5,
++  0xB1, 0xD5, 0xD9, 0x16, 0xAC, 0x75, 0x0C, 0x6D, 0xF2, 0xE0, 0xB5, 0x97, 0x75, 0xD2, 0x68, 0x16,
++  0x1F, 0x00, 0x7D, 0x8B, 0x17, 0xE8, 0x78, 0x48, 0x41, 0x71, 0x2B, 0x18, 0x96, 0x80, 0x11, 0xDB,
++  0x68, 0x39, 0x9C, 0xD6, 0xE0, 0x72, 0x42, 0x86, 0xF0, 0x1B, 0x16, 0x0D, 0x3E, 0x12, 0x94, 0x3D,
++  0x25, 0xA8, 0xA9, 0x30, 0x9E, 0x54, 0x5A, 0xD6, 0x36, 0x6C, 0xD6, 0x8C, 0x20, 0x62, 0x8F, 0xA1,
++  0x6B, 0x1F, 0x7C, 0x6D, 0xB2, 0xB1, 0xC1, 0x2E, 0xAD, 0x36, 0x02, 0x9C, 0x3A, 0xCA, 0x2F, 0x09,
++  0xD2, 0x45, 0x9E, 0xEB, 0xF2, 0xBC, 0x6C, 0xAA, 0x3B, 0x3E, 0x90, 0xBC, 0x38, 0x67, 0x35, 0x4D,
++};
++inline constexpr uint8_t Coefficient[128] = {
++  0x0B, 0x67, 0x1C, 0x0D, 0x6C, 0x57, 0xD3, 0xE7, 0x05, 0x65, 0x94, 0x31, 0x56, 0x55, 0xFD, 0x28,
++  0x08, 0xFA, 0x05, 0x8A, 0xCC, 0x55, 0x39, 0x61, 0x97, 0x63, 0xA0, 0x16, 0x27, 0x3D, 0xED, 0xC1,
++  0x16, 0x40, 0x2A, 0x12, 0xEA, 0x6F, 0xD9, 0xD8, 0x58, 0x56, 0xA8, 0x56, 0x8B, 0x0D, 0x38, 0x5E,
++  0x1E, 0x80, 0x3B, 0x5F, 0x40, 0x80, 0x6F, 0x62, 0x4F, 0x28, 0xA2, 0x69, 0xF3, 0xD3, 0xF7, 0xFD,
++  0xB2, 0xC3, 0x52, 0x43, 0x20, 0x92, 0x9D, 0x97, 0x8D, 0xA0, 0x15, 0x07, 0x15, 0x6E, 0xA4, 0x0D,
++  0x56, 0xD3, 0x37, 0x1A, 0xC4, 0x9E, 0xDF, 0x02, 0x49, 0xB8, 0x0A, 0x84, 0x62, 0xF5, 0xFA, 0xB9,
++  0x3F, 0xA4, 0x09, 0x76, 0xCC, 0xAA, 0xB9, 0x9B, 0xA6, 0x4F, 0xC1, 0x6A, 0x64, 0xCE, 0xD8, 0x77,
++  0xAB, 0x4B, 0xF9, 0xA0, 0xAE, 0xDA, 0xF1, 0x67, 0x87, 0x7C, 0x98, 0x5C, 0x7E, 0xB8, 0x73, 0xF5,
++};
++inline constexpr uint8_t PrivateExponent[256] = {
++  0x7F, 0x76, 0xCD, 0x0E, 0xE2, 0xD4, 0xDE, 0x05, 0x1C, 0xC6, 0xD9, 0xA8, 0x0E, 0x8D, 0xFA, 0x7B,
++  0xCA, 0x1E, 0xAA, 0x27, 0x1A, 0x40, 0xF8, 0xF1, 0x22, 0x87, 0x35, 0xDD, 0xDB, 0xFD, 0xEE, 0xF8,
++  0xC2, 0xBC, 0xBD, 0x01, 0xFB, 0x8B, 0xE2, 0x3E, 0x63, 0xB2, 0xB1, 0x22, 0x5C, 0x56, 0x49, 0x6E,
++  0x11, 0xBE, 0x07, 0x44, 0x0B, 0x9A, 0x26, 0x66, 0xD1, 0x49, 0x2C, 0x8F, 0xD3, 0x1B, 0xCF, 0xA4,
++  0xA1, 0xB8, 0xD1, 0xFB, 0xA4, 0x9E, 0xD2, 0x21, 0x28, 0x83, 0x09, 0x8A, 0xF6, 0xA0, 0x0B, 0xA3,
++  0xD6, 0x0F, 0x9B, 0x63, 0x68, 0xCC, 0xBC, 0x0C, 0x4E, 0x14, 0x5B, 0x27, 0xA4, 0xA9, 0xF4, 0x2B,
++  0xB9, 0xB8, 0x7B, 0xC0, 0xE6, 0x51, 0xAD, 0x1D, 0x77, 0xD4, 0x6B, 0xB9, 0xCE, 0x20, 0xD1, 0x26,
++  0x66, 0x7E, 0x5E, 0x9E, 0xA2, 0xE9, 0x6B, 0x90, 0xF3, 0x73, 0xB8, 0x52, 0x8F, 0x44, 0x11, 0x03,
++  0x0C, 0x13, 0x97, 0x39, 0x3D, 0x13, 0x22, 0x58, 0xD5, 0x43, 0x82, 0x49, 0xDA, 0x6E, 0x7C, 0xA1,
++  0xC5, 0x8C, 0xA5, 0xB0, 0x09, 0xE0, 0xCE, 0x3D, 0xDF, 0xF4, 0x9D, 0x3C, 0x97, 0x15, 0xE2, 0x6A,
++  0xC7, 0x2B, 0x3C, 0x50, 0x93, 0x23, 0xDB, 0xBA, 0x4A, 0x22, 0x66, 0x44, 0xAC, 0x78, 0xBB, 0x0E,
++  0x1A, 0x27, 0x43, 0xB5, 0x71, 0x67, 0xAF, 0xF4, 0xAB, 0x48, 0x46, 0x93, 0x73, 0xD0, 0x42, 0xAB,
++  0x93, 0x63, 0xE5, 0x6C, 0x9A, 0xDE, 0x50, 0x24, 0xC0, 0x23, 0x7D, 0x99, 0x79, 0x3F, 0x22, 0x07,
++  0xE0, 0xC1, 0x48, 0x56, 0x1B, 0xDF, 0x83, 0x09, 0x12, 0xB4, 0x2D, 0x45, 0x6B, 0xC9, 0xC0, 0x68,
++  0x85, 0x99, 0x90, 0x79, 0x96, 0x1A, 0xD7, 0xF5, 0x4D, 0x1F, 0x37, 0x83, 0x40, 0x4A, 0xEC, 0x39,
++  0x37, 0xA6, 0x80, 0x92, 0x7D, 0xC5, 0x80, 0xC7, 0xD6, 0x6F, 0xFE, 0x8A, 0x79, 0x89, 0xC6, 0xB1,
++};
++} // namespace FakeKeysetData
++inline constexpr Rsa2048Keyset kFakeKeyset = {
++  FakeKeysetData::PublicExponent, sizeof(FakeKeysetData::PublicExponent),
++  FakeKeysetData::Modulus, sizeof(FakeKeysetData::Modulus),
++  FakeKeysetData::Prime1, sizeof(FakeKeysetData::Prime1),
++  FakeKeysetData::Prime2, sizeof(FakeKeysetData::Prime2),
++  FakeKeysetData::Exponent1, sizeof(FakeKeysetData::Exponent1),
++  FakeKeysetData::Exponent2, sizeof(FakeKeysetData::Exponent2),
++  FakeKeysetData::Coefficient, sizeof(FakeKeysetData::Coefficient),
++  FakeKeysetData::PrivateExponent, sizeof(FakeKeysetData::PrivateExponent),
++};
++
++namespace PkgDerivedKey3KeysetData {
++inline constexpr uint8_t PublicExponent[4] = {
++  0x00, 0x01, 0x00, 0x01,
++};
++inline constexpr uint8_t Modulus[256] = {
++  0xD2, 0x12, 0xFC, 0x33, 0x5F, 0x6D, 0xDB, 0x83, 0x16, 0x09, 0x62, 0x8B, 0x03, 0x56, 0x27, 0x37,
++  0x82, 0xD4, 0x77, 0x85, 0x35, 0x29, 0x39, 0x2D, 0x52, 0x6B, 0x8C, 0x4C, 0x8C, 0xFB, 0x06, 0xC1,
++  0x84, 0x5B, 0xE7, 0xD4, 0xF7, 0xBC, 0xD2, 0x4E, 0x62, 0x45, 0xCD, 0x2A, 0xBB, 0xD7, 0x77, 0x76,
++  0x45, 0x36, 0x55, 0x27, 0x3F, 0xB3, 0xF5, 0xF9, 0x8E, 0xDA, 0x4B, 0xEF, 0xAA, 0x59, 0xAE, 0xB3,
++  0x9B, 0xEA, 0x54, 0x98, 0xD2, 0x06, 0x32, 0x6A, 0x58, 0x31, 0x2A, 0xE0, 0xD4, 0x4F, 0x90, 0xB5,
++  0x0A, 0x7D, 0xEC, 0xF4, 0x3A, 0x9C, 0x52, 0x67, 0x2D, 0x99, 0x31, 0x8E, 0x0C, 0x43, 0xE6, 0x82,
++  0xFE, 0x07, 0x46, 0xE1, 0x2E, 0x50, 0xD4, 0x1F, 0x2D, 0x2F, 0x7E, 0xD9, 0x08, 0xBA, 0x06, 0xB3,
++  0xBF, 0x2E, 0x20, 0x3F, 0x4E, 0x3F, 0xFE, 0x44, 0xFF, 0xAA, 0x50, 0x43, 0x57, 0x91, 0x69, 0x94,
++  0x49, 0x15, 0x82, 0x82, 0xE4, 0x0F, 0x4C, 0x8D, 0x9D, 0x2C, 0xC9, 0x5B, 0x1D, 0x64, 0xBF, 0x88,
++  0x8B, 0xD4, 0xC5, 0x94, 0xE7, 0x65, 0x47, 0x84, 0x1E, 0xE5, 0x79, 0x10, 0xFB, 0x98, 0x93, 0x47,
++  0xB9, 0x7D, 0x85, 0x12, 0xA6, 0x40, 0x98, 0x2C, 0xF7, 0x92, 0xBC, 0x95, 0x19, 0x32, 0xED, 0xE8,
++  0x90, 0x56, 0x0D, 0x65, 0xC1, 0xAA, 0x78, 0xC6, 0x2E, 0x54, 0xFD, 0x5F, 0x54, 0xA1, 0xF6, 0x7E,
++  0xE5, 0xE0, 0x5F, 0x61, 0xC1, 0x20, 0xB4, 0xB9, 0xB4, 0x33, 0x08, 0x70, 0xE4, 0xDF, 0x89, 0x56,
++  0xED, 0x01, 0x29, 0x46, 0x77, 0x5F, 0x8C, 0xB8, 0xA9, 0xF5, 0x1E, 0x2E, 0xB3, 0xB9, 0xBF, 0xE0,
++  0x09, 0xB7, 0x8D, 0x28, 0xD4, 0xA6, 0xC3, 0xB8, 0x1E, 0x1F, 0x07, 0xEB, 0xB4, 0x12, 0x0B, 0x95,
++  0xB8, 0x85, 0x30, 0xFD, 0xDC, 0x39, 0x13, 0xD0, 0x7C, 0xDC, 0x8F, 0xED, 0xF9, 0xC9, 0xA3, 0xC1,
++};
++inline constexpr uint8_t Prime1[128] = {
++  0xF9, 0x67, 0xAD, 0x99, 0x12, 0x31, 0x0C, 0x56, 0xA2, 0x2E, 0x16, 0x1C, 0x46, 0xB3, 0x4D, 0x5B,
++  0x43, 0xBE, 0x42, 0xA2, 0xF6, 0x86, 0x96, 0x80, 0x42, 0xC3, 0xC7, 0x3F, 0xC3, 0x42, 0xF5, 0x87,
++  0x49, 0x33, 0x9F, 0x07, 0x5D, 0x6E, 0x2C, 0x04, 0xFD, 0xE3, 0xE1, 0xB2, 0xAE, 0x0A, 0x0C, 0xF0,
++  0xC7, 0xA6, 0x1C, 0xA1, 0x63, 0x50, 0xC8, 0x09, 0x9C, 0x51, 0x24, 0x52, 0x6C, 0x5E, 0x5E, 0xBD,
++  0x1E, 0x27, 0x06, 0xBB, 0xBC, 0x9E, 0x94, 0xE1, 0x35, 0xD4, 0x6D, 0xB3, 0xCB, 0x3C, 0x68, 0xDD,
++  0x68, 0xB3, 0xFE, 0x6C, 0xCB, 0x8D, 0x82, 0x20, 0x76, 0x23, 0x63, 0xB7, 0xE9, 0x68, 0x10, 0x01,
++  0x4E, 0xDC, 0xBA, 0x27, 0x5D, 0x01, 0xC1, 0x2D, 0x80, 0x5E, 0x2B, 0xAF, 0x82, 0x6B, 0xD8, 0x84,
++  0xB6, 0x10, 0x52, 0x86, 0xA7, 0x89, 0x8E, 0xAE, 0x9A, 0xE2, 0x89, 0xC6, 0xF7, 0xD5, 0x87, 0xFB,
++};
++inline constexpr uint8_t Prime2[128] = {
++  0xD7, 0xA1, 0x0F, 0x9A, 0x8B, 0xF2, 0xC9, 0x11, 0x95, 0x32, 0x9A, 0x8C, 0xF0, 0xD9, 0x40, 0x47,
++  0xF5, 0x68, 0xA0, 0x0D, 0xBD, 0xC1, 0xFC, 0x43, 0x2F, 0x65, 0xF9, 0xC3, 0x61, 0x0F, 0x25, 0x77,
++  0x54, 0xAD, 0xD7, 0x58, 0xAC, 0x84, 0x40, 0x60, 0x8D, 0x3F, 0xF3, 0x65, 0x89, 0x75, 0xB5, 0xC6,
++  0x2C, 0x51, 0x1A, 0x2F, 0x1F, 0x22, 0xE4, 0x43, 0x11, 0x54, 0xBE, 0xC9, 0xB4, 0xC7, 0xB5, 0x1B,
++  0x05, 0x0B, 0xBC, 0x56, 0x9A, 0xCD, 0x4A, 0xD9, 0x73, 0x68, 0x5E, 0x5C, 0xFB, 0x92, 0xB7, 0x8B,
++  0x0D, 0xFF, 0xF5, 0x07, 0xCA, 0xB4, 0xC8, 0x9B, 0x96, 0x3C, 0x07, 0x9E, 0x3E, 0x6B, 0x2A, 0x11,
++  0xF2, 0x8A, 0xB1, 0x8A, 0xD7, 0x2E, 0x1B, 0xA5, 0x53, 0x24, 0x06, 0xED, 0x50, 0xB8, 0x90, 0x67,
++  0xB1, 0xE2, 0x41, 0xC6, 0x92, 0x01, 0xEE, 0x10, 0xF0, 0x61, 0xBB, 0xFB, 0xB2, 0x7D, 0x4A, 0x73,
++};
++inline constexpr uint8_t Exponent1[128] = {
++  0x52, 0xCC, 0x2D, 0xA0, 0x9C, 0x9E, 0x75, 0xE7, 0x28, 0xEE, 0x3D, 0xDE, 0xE3, 0x45, 0xD1, 0x4F,
++  0x94, 0x1C, 0xCC, 0xC8, 0x87, 0x29, 0x45, 0x3B, 0x8D, 0x6E, 0xAB, 0x6E, 0x2A, 0xA7, 0xC7, 0x15,
++  0x43, 0xA3, 0x04, 0x8F, 0x90, 0x5F, 0xEB, 0xF3, 0x38, 0x4A, 0x77, 0xFA, 0x36, 0xB7, 0x15, 0x76,
++  0xB6, 0x01, 0x1A, 0x8E, 0x25, 0x87, 0x82, 0xF1, 0x55, 0xD8, 0xC6, 0x43, 0x2A, 0xC0, 0xE5, 0x98,
++  0xC9, 0x32, 0xD1, 0x94, 0x6F, 0xD9, 0x01, 0xBA, 0x06, 0x81, 0xE0, 0x6D, 0x88, 0xF2, 0x24, 0x2A,
++  0x25, 0x01, 0x64, 0x5C, 0xBF, 0xF2, 0xD9, 0x99, 0x67, 0x3E, 0xF6, 0x72, 0xEE, 0xE4, 0xE2, 0x33,
++  0x5C, 0xF8, 0x00, 0x40, 0xE3, 0x2A, 0x9A, 0xF4, 0x3D, 0x22, 0x86, 0x44, 0x3C, 0xFB, 0x0A, 0xA5,
++  0x7C, 0x3F, 0xCC, 0xF5, 0xF1, 0x16, 0xC4, 0xAC, 0x88, 0xB4, 0xDE, 0x62, 0x94, 0x92, 0x6A, 0x13,
++};
++inline constexpr uint8_t Exponent2[128] = {
++  0x7C, 0x9D, 0xAD, 0x39, 0xE0, 0xD5, 0x60, 0x14, 0x94, 0x48, 0x19, 0x7F, 0x88, 0x95, 0xD5, 0x8B,
++  0x80, 0xAD, 0x85, 0x8A, 0x4B, 0x77, 0x37, 0x85, 0xD0, 0x77, 0xBB, 0xBF, 0x89, 0x71, 0x4A, 0x72,
++  0xCB, 0x72, 0x68, 0x38, 0xEC, 0x02, 0xC6, 0x7D, 0xC6, 0x44, 0x06, 0x33, 0x51, 0x1C, 0xC0, 0xFF,
++  0x95, 0x8F, 0x0D, 0x75, 0xDC, 0x25, 0xBB, 0x0B, 0x73, 0x91, 0xA9, 0x6D, 0x42, 0xD8, 0x03, 0xB7,
++  0x68, 0xD4, 0x1E, 0x75, 0x62, 0xA3, 0x70, 0x35, 0x79, 0x78, 0x00, 0xC8, 0xF5, 0xEF, 0x15, 0xB9,
++  0xFC, 0x4E, 0x47, 0x5A, 0xC8, 0x70, 0x70, 0x5B, 0x52, 0x98, 0xC0, 0xC2, 0x58, 0x4A, 0x70, 0x96,
++  0xCC, 0xB8, 0x10, 0xE1, 0x2F, 0x78, 0x8B, 0x2B, 0xA1, 0x7F, 0xF9, 0xAC, 0xDE, 0xF0, 0xBB, 0x2B,
++  0xE2, 0x66, 0xE3, 0x22, 0x92, 0x31, 0x21, 0x57, 0x92, 0xC4, 0xB8, 0xF2, 0x3E, 0x76, 0x20, 0x37,
++};
++inline constexpr uint8_t Coefficient[128] = {
++  0x45, 0x97, 0x55, 0xD4, 0x22, 0x08, 0x5E, 0xF3, 0x5C, 0xB4, 0x05, 0x7A, 0xFD, 0xAA, 0x42, 0x42,
++  0xAD, 0x9A, 0x8C, 0xA0, 0x6C, 0xBB, 0x1D, 0x68, 0x54, 0x54, 0x6E, 0x3E, 0x32, 0xE3, 0x53, 0x73,
++  0x76, 0xF1, 0x3E, 0x01, 0xEA, 0xD3, 0xCF, 0xEB, 0xEB, 0x23, 0x3E, 0xC0, 0xBE, 0xCE, 0xEC, 0x2C,
++  0x89, 0x5F, 0xA8, 0x27, 0x3A, 0x4C, 0xB7, 0xE6, 0x74, 0xBC, 0x45, 0x4C, 0x26, 0xC8, 0x25, 0xFF,
++  0x34, 0x63, 0x25, 0x37, 0xE1, 0x48, 0x10, 0xC1, 0x93, 0xA6, 0xAF, 0xEB, 0xBA, 0xE3, 0xA2, 0xF1,
++  0x3D, 0xEF, 0x63, 0xD8, 0xF4, 0xFD, 0xD3, 0xEE, 0xE2, 0x5D, 0xE9, 0x33, 0xCC, 0xAD, 0xBA, 0x75,
++  0x5C, 0x85, 0xAF, 0xCE, 0xA9, 0x3D, 0xD1, 0xA2, 0x17, 0xF3, 0xF6, 0x98, 0xB3, 0x50, 0x8E, 0x5E,
++  0xF6, 0xEB, 0x02, 0x8E, 0xA1, 0x62, 0xA7, 0xD6, 0x2C, 0xEC, 0x91, 0xFF, 0x15, 0x40, 0xD2, 0xE3,
++};
++inline constexpr uint8_t PrivateExponent[256] = {
++  0x32, 0xD9, 0x03, 0x90, 0x8F, 0xBD, 0xB0, 0x8F, 0x57, 0x2B, 0x28, 0x5E, 0x0B, 0x8D, 0xB3, 0xEA,
++  0x5C, 0xD1, 0x7E, 0xA8, 0x90, 0x88, 0x8C, 0xDD, 0x6A, 0x80, 0xBB, 0xB1, 0xDF, 0xC1, 0xF7, 0x0D,
++  0xAA, 0x32, 0xF0, 0xB7, 0x7C, 0xCB, 0x88, 0x80, 0x0E, 0x8B, 0x64, 0xB0, 0xBE, 0x4C, 0xD6, 0x0E,
++  0x9B, 0x8C, 0x1E, 0x2A, 0x64, 0xE1, 0xF3, 0x5C, 0xD7, 0x76, 0x01, 0x41, 0x5E, 0x93, 0x5C, 0x94,
++  0xFE, 0xDD, 0x46, 0x62, 0xC3, 0x1B, 0x5A, 0xE2, 0xA0, 0xBC, 0x2D, 0xEB, 0xC3, 0x98, 0x0A, 0xA7,
++  0xB7, 0x85, 0x69, 0x70, 0x68, 0x2B, 0x64, 0x4A, 0xB3, 0x1F, 0xCC, 0x7D, 0xDC, 0x7C, 0x26, 0xF4,
++  0x77, 0xF6, 0x5C, 0xF2, 0xAE, 0x5A, 0x44, 0x2D, 0xD3, 0xAB, 0x16, 0x62, 0x04, 0x19, 0xBA, 0xFB,
++  0x90, 0xFF, 0xE2, 0x30, 0x50, 0x89, 0x6E, 0xCB, 0x56, 0xB2, 0xEB, 0xC0, 0x91, 0x16, 0x92, 0x5E,
++  0x30, 0x8E, 0xAE, 0xC7, 0x94, 0x5D, 0xFD, 0x35, 0xE1, 0x20, 0xF8, 0xAD, 0x3E, 0xBC, 0x08, 0xBF,
++  0xC0, 0x36, 0x74, 0x9F, 0xD5, 0xBB, 0x52, 0x08, 0xFD, 0x06, 0x66, 0xF3, 0x7A, 0xB3, 0x04, 0xF4,
++  0x75, 0x29, 0x5D, 0xE9, 0x5F, 0xAA, 0x10, 0x30, 0xB2, 0x0F, 0x5A, 0x1A, 0xC1, 0x2A, 0xB3, 0xFE,
++  0xCB, 0x21, 0xAD, 0x80, 0xEC, 0x8F, 0x20, 0x09, 0x1C, 0xDB, 0xC5, 0x58, 0x94, 0xC2, 0x9C, 0xC6,
++  0xCE, 0x82, 0x65, 0x3E, 0x57, 0x90, 0xBC, 0xA9, 0x8B, 0x06, 0xB4, 0xF0, 0x72, 0xF6, 0x77, 0xDF,
++  0x98, 0x64, 0xF1, 0xEC, 0xFE, 0x37, 0x2D, 0xBC, 0xAE, 0x8C, 0x08, 0x81, 0x1F, 0xC3, 0xC9, 0x89,
++  0x1A, 0xC7, 0x42, 0x82, 0x4B, 0x2E, 0xDC, 0x8E, 0x8D, 0x73, 0xCE, 0xB1, 0xCC, 0x01, 0xD9, 0x08,
++  0x70, 0x87, 0x3C, 0x44, 0x08, 0xEC, 0x49, 0x8F, 0x81, 0x5A, 0xE2, 0x40, 0xFF, 0x77, 0xFC, 0x0D,
++};
++} // namespace PkgDerivedKey3KeysetData
++inline constexpr Rsa2048Keyset kPkgDerivedKey3Keyset = {
++  PkgDerivedKey3KeysetData::PublicExponent, sizeof(PkgDerivedKey3KeysetData::PublicExponent),
++  PkgDerivedKey3KeysetData::Modulus, sizeof(PkgDerivedKey3KeysetData::Modulus),
++  PkgDerivedKey3KeysetData::Prime1, sizeof(PkgDerivedKey3KeysetData::Prime1),
++  PkgDerivedKey3KeysetData::Prime2, sizeof(PkgDerivedKey3KeysetData::Prime2),
++  PkgDerivedKey3KeysetData::Exponent1, sizeof(PkgDerivedKey3KeysetData::Exponent1),
++  PkgDerivedKey3KeysetData::Exponent2, sizeof(PkgDerivedKey3KeysetData::Exponent2),
++  PkgDerivedKey3KeysetData::Coefficient, sizeof(PkgDerivedKey3KeysetData::Coefficient),
++  PkgDerivedKey3KeysetData::PrivateExponent, sizeof(PkgDerivedKey3KeysetData::PrivateExponent),
++};
++
++}} // namespace NArchive::NPS4PKG
+diff --git a/NanaZip.Core/Extensions/Ps4Pkg/Ps4PkgTypes.h b/NanaZip.Core/Extensions/Ps4Pkg/Ps4PkgTypes.h
+new file mode 100644
+index 00000000..054cfa64
+--- /dev/null
++++ b/NanaZip.Core/Extensions/Ps4Pkg/Ps4PkgTypes.h
+@@ -0,0 +1,696 @@
++// Ps4PkgTypes.h
++// Adapted from shadPS4 Emulator Project (GPL-2.0-or-later) pkg_type.cpp
++#pragma once
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <cstring>
++#include <string_view>
++
++namespace NArchive {
++namespace NPS4PKG {
++
++inline uint16_t ReadU16BE(const uint8_t *p) noexcept {
++  return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
++}
++inline uint32_t ReadU32BE(const uint8_t *p) noexcept {
++  return (static_cast<uint32_t>(p[0]) << 24) |
++         (static_cast<uint32_t>(p[1]) << 16) |
++         (static_cast<uint32_t>(p[2]) << 8) |
++         static_cast<uint32_t>(p[3]);
++}
++inline uint64_t ReadU64BE(const uint8_t *p) noexcept {
++  return (static_cast<uint64_t>(ReadU32BE(p)) << 32) | ReadU32BE(p + 4);
++}
++inline uint16_t ReadU16LE(const uint8_t *p) noexcept {
++  uint16_t v; std::memcpy(&v, p, sizeof(v)); return v;
++}
++inline uint32_t ReadU32LE(const uint8_t *p) noexcept {
++  uint32_t v; std::memcpy(&v, p, sizeof(v)); return v;
++}
++inline uint64_t ReadU64LE(const uint8_t *p) noexcept {
++  uint64_t v; std::memcpy(&v, p, sizeof(v)); return v;
++}
++inline int64_t ReadS64LE(const uint8_t *p) noexcept {
++  int64_t v; std::memcpy(&v, p, sizeof(v)); return v;
++}
++
++constexpr uint32_t kPkgMagic = 0x7F434E54u;
++constexpr uint32_t kPfscMagic = 0x43534650u;
++constexpr uint32_t kPfsBlockSize = 0x10000u;
++constexpr uint32_t kXtsSectorSize = 0x1000u;
++constexpr uint32_t kInodeSize = 0xA8u;
++
++constexpr uint32_t kPfsTypeFile = 2;
++constexpr uint32_t kPfsTypeDir = 3;
++constexpr uint32_t kPfsTypeCurrentDir = 4;
++constexpr uint32_t kPfsTypeParentDir = 5;
++
++struct PkgEntry {
++  uint32_t id = 0;
++  uint32_t filename_offset = 0;
++  uint32_t flags1 = 0;
++  uint32_t flags2 = 0;
++  uint32_t offset = 0;
++  uint32_t size = 0;
++  uint8_t raw[32] = {};
++};
++
++struct PfsInode {
++  uint16_t mode = 0;
++  uint16_t nlink = 0;
++  uint32_t flags = 0;
++  int64_t size = 0;
++  uint32_t blocks = 0;
++  uint32_t loc = 0;
++};
++
++struct PkgEntryName {
++  uint32_t type;
++  std::string_view name;
++};
++
++inline constexpr std::array<PkgEntryName, 611> kPkgEntryNames = {{
++  {0x0001u, "digests"},
++  {0x0010u, "entry_keys"},
++  {0x0020u, "image_key"},
++  {0x0080u, "general_digests"},
++  {0x0100u, "metas"},
++  {0x0200u, "entry_names"},
++  {0x0400u, "license.dat"},
++  {0x0401u, "license.info"},
++  {0x0402u, "nptitle.dat"},
++  {0x0403u, "npbind.dat"},
++  {0x0404u, "selfinfo.dat"},
++  {0x0406u, "imageinfo.dat"},
++  {0x0407u, "target-deltainfo.dat"},
++  {0x0408u, "origin-deltainfo.dat"},
++  {0x0409u, "psreserved.dat"},
++  {0x1000u, "param.sfo"},
++  {0x1001u, "playgo-chunk.dat"},
++  {0x1002u, "playgo-chunk.sha"},
++  {0x1003u, "playgo-manifest.xml"},
++  {0x1004u, "pronunciation.xml"},
++  {0x1005u, "pronunciation.sig"},
++  {0x1006u, "pic1.png"},
++  {0x1007u, "pubtoolinfo.dat"},
++  {0x1008u, "app/playgo-chunk.dat"},
++  {0x1009u, "app/playgo-chunk.sha"},
++  {0x100Au, "app/playgo-manifest.xml"},
++  {0x100Bu, "shareparam.json"},
++  {0x100Cu, "shareoverlayimage.png"},
++  {0x100Du, "save_data.png"},
++  {0x100Eu, "shareprivacyguardimage.png"},
++  {0x1200u, "icon0.png"},
++  {0x1201u, "icon0_00.png"},
++  {0x1202u, "icon0_01.png"},
++  {0x1203u, "icon0_02.png"},
++  {0x1204u, "icon0_03.png"},
++  {0x1205u, "icon0_04.png"},
++  {0x1206u, "icon0_05.png"},
++  {0x1207u, "icon0_06.png"},
++  {0x1208u, "icon0_07.png"},
++  {0x1209u, "icon0_08.png"},
++  {0x120Au, "icon0_09.png"},
++  {0x120Bu, "icon0_10.png"},
++  {0x120Cu, "icon0_11.png"},
++  {0x120Du, "icon0_12.png"},
++  {0x120Eu, "icon0_13.png"},
++  {0x120Fu, "icon0_14.png"},
++  {0x1210u, "icon0_15.png"},
++  {0x1211u, "icon0_16.png"},
++  {0x1212u, "icon0_17.png"},
++  {0x1213u, "icon0_18.png"},
++  {0x1214u, "icon0_19.png"},
++  {0x1215u, "icon0_20.png"},
++  {0x1216u, "icon0_21.png"},
++  {0x1217u, "icon0_22.png"},
++  {0x1218u, "icon0_23.png"},
++  {0x1219u, "icon0_24.png"},
++  {0x121Au, "icon0_25.png"},
++  {0x121Bu, "icon0_26.png"},
++  {0x121Cu, "icon0_27.png"},
++  {0x121Du, "icon0_28.png"},
++  {0x121Eu, "icon0_29.png"},
++  {0x121Fu, "icon0_30.png"},
++  {0x1220u, "pic0.png"},
++  {0x1240u, "snd0.at9"},
++  {0x1241u, "pic1_00.png"},
++  {0x1242u, "pic1_01.png"},
++  {0x1243u, "pic1_02.png"},
++  {0x1244u, "pic1_03.png"},
++  {0x1245u, "pic1_04.png"},
++  {0x1246u, "pic1_05.png"},
++  {0x1247u, "pic1_06.png"},
++  {0x1248u, "pic1_07.png"},
++  {0x1249u, "pic1_08.png"},
++  {0x124Au, "pic1_09.png"},
++  {0x124Bu, "pic1_10.png"},
++  {0x124Cu, "pic1_11.png"},
++  {0x124Du, "pic1_12.png"},
++  {0x124Eu, "pic1_13.png"},
++  {0x124Fu, "pic1_14.png"},
++  {0x1250u, "pic1_15.png"},
++  {0x1251u, "pic1_16.png"},
++  {0x1252u, "pic1_17.png"},
++  {0x1253u, "pic1_18.png"},
++  {0x1254u, "pic1_19.png"},
++  {0x1255u, "pic1_20.png"},
++  {0x1256u, "pic1_21.png"},
++  {0x1257u, "pic1_22.png"},
++  {0x1258u, "pic1_23.png"},
++  {0x1259u, "pic1_24.png"},
++  {0x125Au, "pic1_25.png"},
++  {0x125Bu, "pic1_26.png"},
++  {0x125Cu, "pic1_27.png"},
++  {0x125Du, "pic1_28.png"},
++  {0x125Eu, "pic1_29.png"},
++  {0x125Fu, "pic1_30.png"},
++  {0x1260u, "changeinfo/changeinfo.xml"},
++  {0x1261u, "changeinfo/changeinfo_00.xml"},
++  {0x1262u, "changeinfo/changeinfo_01.xml"},
++  {0x1263u, "changeinfo/changeinfo_02.xml"},
++  {0x1264u, "changeinfo/changeinfo_03.xml"},
++  {0x1265u, "changeinfo/changeinfo_04.xml"},
++  {0x1266u, "changeinfo/changeinfo_05.xml"},
++  {0x1267u, "changeinfo/changeinfo_06.xml"},
++  {0x1268u, "changeinfo/changeinfo_07.xml"},
++  {0x1269u, "changeinfo/changeinfo_08.xml"},
++  {0x126Au, "changeinfo/changeinfo_09.xml"},
++  {0x126Bu, "changeinfo/changeinfo_10.xml"},
++  {0x126Cu, "changeinfo/changeinfo_11.xml"},
++  {0x126Du, "changeinfo/changeinfo_12.xml"},
++  {0x126Eu, "changeinfo/changeinfo_13.xml"},
++  {0x126Fu, "changeinfo/changeinfo_14.xml"},
++  {0x1270u, "changeinfo/changeinfo_15.xml"},
++  {0x1271u, "changeinfo/changeinfo_16.xml"},
++  {0x1272u, "changeinfo/changeinfo_17.xml"},
++  {0x1273u, "changeinfo/changeinfo_18.xml"},
++  {0x1274u, "changeinfo/changeinfo_19.xml"},
++  {0x1275u, "changeinfo/changeinfo_20.xml"},
++  {0x1276u, "changeinfo/changeinfo_21.xml"},
++  {0x1277u, "changeinfo/changeinfo_22.xml"},
++  {0x1278u, "changeinfo/changeinfo_23.xml"},
++  {0x1279u, "changeinfo/changeinfo_24.xml"},
++  {0x127Au, "changeinfo/changeinfo_25.xml"},
++  {0x127Bu, "changeinfo/changeinfo_26.xml"},
++  {0x127Cu, "changeinfo/changeinfo_27.xml"},
++  {0x127Du, "changeinfo/changeinfo_28.xml"},
++  {0x127Eu, "changeinfo/changeinfo_29.xml"},
++  {0x127Fu, "changeinfo/changeinfo_30.xml"},
++  {0x1280u, "icon0.dds"},
++  {0x1281u, "icon0_00.dds"},
++  {0x1282u, "icon0_01.dds"},
++  {0x1283u, "icon0_02.dds"},
++  {0x1284u, "icon0_03.dds"},
++  {0x1285u, "icon0_04.dds"},
++  {0x1286u, "icon0_05.dds"},
++  {0x1287u, "icon0_06.dds"},
++  {0x1288u, "icon0_07.dds"},
++  {0x1289u, "icon0_08.dds"},
++  {0x128Au, "icon0_09.dds"},
++  {0x128Bu, "icon0_10.dds"},
++  {0x128Cu, "icon0_11.dds"},
++  {0x128Du, "icon0_12.dds"},
++  {0x128Eu, "icon0_13.dds"},
++  {0x128Fu, "icon0_14.dds"},
++  {0x1290u, "icon0_15.dds"},
++  {0x1291u, "icon0_16.dds"},
++  {0x1292u, "icon0_17.dds"},
++  {0x1293u, "icon0_18.dds"},
++  {0x1294u, "icon0_19.dds"},
++  {0x1295u, "icon0_20.dds"},
++  {0x1296u, "icon0_21.dds"},
++  {0x1297u, "icon0_22.dds"},
++  {0x1298u, "icon0_23.dds"},
++  {0x1299u, "icon0_24.dds"},
++  {0x129Au, "icon0_25.dds"},
++  {0x129Bu, "icon0_26.dds"},
++  {0x129Cu, "icon0_27.dds"},
++  {0x129Du, "icon0_28.dds"},
++  {0x129Eu, "icon0_29.dds"},
++  {0x129Fu, "icon0_30.dds"},
++  {0x12A0u, "pic0.dds"},
++  {0x12C0u, "pic1.dds"},
++  {0x12C1u, "pic1_00.dds"},
++  {0x12C2u, "pic1_01.dds"},
++  {0x12C3u, "pic1_02.dds"},
++  {0x12C4u, "pic1_03.dds"},
++  {0x12C5u, "pic1_04.dds"},
++  {0x12C6u, "pic1_05.dds"},
++  {0x12C7u, "pic1_06.dds"},
++  {0x12C8u, "pic1_07.dds"},
++  {0x12C9u, "pic1_08.dds"},
++  {0x12CAu, "pic1_09.dds"},
++  {0x12CBu, "pic1_10.dds"},
++  {0x12CCu, "pic1_11.dds"},
++  {0x12CDu, "pic1_12.dds"},
++  {0x12CEu, "pic1_13.dds"},
++  {0x12CFu, "pic1_14.dds"},
++  {0x12D0u, "pic1_15.dds"},
++  {0x12D1u, "pic1_16.dds"},
++  {0x12D2u, "pic1_17.dds"},
++  {0x12D3u, "pic1_18.dds"},
++  {0x12D4u, "pic1_19.dds"},
++  {0x12D5u, "pic1_20.dds"},
++  {0x12D6u, "pic1_21.dds"},
++  {0x12D7u, "pic1_22.dds"},
++  {0x12D8u, "pic1_23.dds"},
++  {0x12D9u, "pic1_24.dds"},
++  {0x12DAu, "pic1_25.dds"},
++  {0x12DBu, "pic1_26.dds"},
++  {0x12DCu, "pic1_27.dds"},
++  {0x12DDu, "pic1_28.dds"},
++  {0x12DEu, "pic1_29.dds"},
++  {0x12DFu, "pic1_30.dds"},
++  {0x1400u, "trophy/trophy00.trp"},
++  {0x1401u, "trophy/trophy01.trp"},
++  {0x1402u, "trophy/trophy02.trp"},
++  {0x1403u, "trophy/trophy03.trp"},
++  {0x1404u, "trophy/trophy04.trp"},
++  {0x1405u, "trophy/trophy05.trp"},
++  {0x1406u, "trophy/trophy06.trp"},
++  {0x1407u, "trophy/trophy07.trp"},
++  {0x1408u, "trophy/trophy08.trp"},
++  {0x1409u, "trophy/trophy09.trp"},
++  {0x140Au, "trophy/trophy10.trp"},
++  {0x140Bu, "trophy/trophy11.trp"},
++  {0x140Cu, "trophy/trophy12.trp"},
++  {0x140Du, "trophy/trophy13.trp"},
++  {0x140Eu, "trophy/trophy14.trp"},
++  {0x140Fu, "trophy/trophy15.trp"},
++  {0x1410u, "trophy/trophy16.trp"},
++  {0x1411u, "trophy/trophy17.trp"},
++  {0x1412u, "trophy/trophy18.trp"},
++  {0x1413u, "trophy/trophy19.trp"},
++  {0x1414u, "trophy/trophy20.trp"},
++  {0x1415u, "trophy/trophy21.trp"},
++  {0x1416u, "trophy/trophy22.trp"},
++  {0x1417u, "trophy/trophy23.trp"},
++  {0x1418u, "trophy/trophy24.trp"},
++  {0x1419u, "trophy/trophy25.trp"},
++  {0x141Au, "trophy/trophy26.trp"},
++  {0x141Bu, "trophy/trophy27.trp"},
++  {0x141Cu, "trophy/trophy28.trp"},
++  {0x141Du, "trophy/trophy29.trp"},
++  {0x141Eu, "trophy/trophy30.trp"},
++  {0x141Fu, "trophy/trophy31.trp"},
++  {0x1420u, "trophy/trophy32.trp"},
++  {0x1421u, "trophy/trophy33.trp"},
++  {0x1422u, "trophy/trophy34.trp"},
++  {0x1423u, "trophy/trophy35.trp"},
++  {0x1424u, "trophy/trophy36.trp"},
++  {0x1425u, "trophy/trophy37.trp"},
++  {0x1426u, "trophy/trophy38.trp"},
++  {0x1427u, "trophy/trophy39.trp"},
++  {0x1428u, "trophy/trophy40.trp"},
++  {0x1429u, "trophy/trophy41.trp"},
++  {0x142Au, "trophy/trophy42.trp"},
++  {0x142Bu, "trophy/trophy43.trp"},
++  {0x142Cu, "trophy/trophy44.trp"},
++  {0x142Du, "trophy/trophy45.trp"},
++  {0x142Eu, "trophy/trophy46.trp"},
++  {0x142Fu, "trophy/trophy47.trp"},
++  {0x1430u, "trophy/trophy48.trp"},
++  {0x1431u, "trophy/trophy49.trp"},
++  {0x1432u, "trophy/trophy50.trp"},
++  {0x1433u, "trophy/trophy51.trp"},
++  {0x1434u, "trophy/trophy52.trp"},
++  {0x1435u, "trophy/trophy53.trp"},
++  {0x1436u, "trophy/trophy54.trp"},
++  {0x1437u, "trophy/trophy55.trp"},
++  {0x1438u, "trophy/trophy56.trp"},
++  {0x1439u, "trophy/trophy57.trp"},
++  {0x143Au, "trophy/trophy58.trp"},
++  {0x143Bu, "trophy/trophy59.trp"},
++  {0x143Cu, "trophy/trophy60.trp"},
++  {0x143Du, "trophy/trophy61.trp"},
++  {0x143Eu, "trophy/trophy62.trp"},
++  {0x143Fu, "trophy/trophy63.trp"},
++  {0x1440u, "trophy/trophy64.trp"},
++  {0x1441u, "trophy/trophy65.trp"},
++  {0x1442u, "trophy/trophy66.trp"},
++  {0x1443u, "trophy/trophy67.trp"},
++  {0x1444u, "trophy/trophy68.trp"},
++  {0x1445u, "trophy/trophy69.trp"},
++  {0x1446u, "trophy/trophy70.trp"},
++  {0x1447u, "trophy/trophy71.trp"},
++  {0x1448u, "trophy/trophy72.trp"},
++  {0x1449u, "trophy/trophy73.trp"},
++  {0x144Au, "trophy/trophy74.trp"},
++  {0x144Bu, "trophy/trophy75.trp"},
++  {0x144Cu, "trophy/trophy76.trp"},
++  {0x144Du, "trophy/trophy77.trp"},
++  {0x144Eu, "trophy/trophy78.trp"},
++  {0x144Fu, "trophy/trophy79.trp"},
++  {0x1450u, "trophy/trophy80.trp"},
++  {0x1451u, "trophy/trophy81.trp"},
++  {0x1452u, "trophy/trophy82.trp"},
++  {0x1453u, "trophy/trophy83.trp"},
++  {0x1454u, "trophy/trophy84.trp"},
++  {0x1455u, "trophy/trophy85.trp"},
++  {0x1456u, "trophy/trophy86.trp"},
++  {0x1457u, "trophy/trophy87.trp"},
++  {0x1458u, "trophy/trophy88.trp"},
++  {0x1459u, "trophy/trophy89.trp"},
++  {0x145Au, "trophy/trophy90.trp"},
++  {0x145Bu, "trophy/trophy91.trp"},
++  {0x145Cu, "trophy/trophy92.trp"},
++  {0x145Du, "trophy/trophy93.trp"},
++  {0x145Eu, "trophy/trophy94.trp"},
++  {0x145Fu, "trophy/trophy95.trp"},
++  {0x1460u, "trophy/trophy96.trp"},
++  {0x1461u, "trophy/trophy97.trp"},
++  {0x1462u, "trophy/trophy98.trp"},
++  {0x1463u, "trophy/trophy99.trp"},
++  {0x1600u, "keymap_rp/001.png"},
++  {0x1601u, "keymap_rp/002.png"},
++  {0x1602u, "keymap_rp/003.png"},
++  {0x1603u, "keymap_rp/004.png"},
++  {0x1604u, "keymap_rp/005.png"},
++  {0x1605u, "keymap_rp/006.png"},
++  {0x1606u, "keymap_rp/007.png"},
++  {0x1607u, "keymap_rp/008.png"},
++  {0x1608u, "keymap_rp/009.png"},
++  {0x1609u, "keymap_rp/010.png"},
++  {0x1610u, "keymap_rp/00/001.png"},
++  {0x1611u, "keymap_rp/00/002.png"},
++  {0x1612u, "keymap_rp/00/003.png"},
++  {0x1613u, "keymap_rp/00/004.png"},
++  {0x1614u, "keymap_rp/00/005.png"},
++  {0x1615u, "keymap_rp/00/006.png"},
++  {0x1616u, "keymap_rp/00/007.png"},
++  {0x1617u, "keymap_rp/00/008.png"},
++  {0x1618u, "keymap_rp/00/009.png"},
++  {0x1619u, "keymap_rp/00/010.png"},
++  {0x1620u, "keymap_rp/01/001.png"},
++  {0x1621u, "keymap_rp/01/002.png"},
++  {0x1622u, "keymap_rp/01/003.png"},
++  {0x1623u, "keymap_rp/01/004.png"},
++  {0x1624u, "keymap_rp/01/005.png"},
++  {0x1625u, "keymap_rp/01/006.png"},
++  {0x1626u, "keymap_rp/01/007.png"},
++  {0x1627u, "keymap_rp/01/008.png"},
++  {0x1628u, "keymap_rp/01/009.png"},
++  {0x1629u, "keymap_rp/01/010.png"},
++  {0x1630u, "keymap_rp/02/001.png"},
++  {0x1631u, "keymap_rp/02/002.png"},
++  {0x1632u, "keymap_rp/02/003.png"},
++  {0x1633u, "keymap_rp/02/004.png"},
++  {0x1634u, "keymap_rp/02/005.png"},
++  {0x1635u, "keymap_rp/02/006.png"},
++  {0x1636u, "keymap_rp/02/007.png"},
++  {0x1637u, "keymap_rp/02/008.png"},
++  {0x1638u, "keymap_rp/02/009.png"},
++  {0x1639u, "keymap_rp/02/010.png"},
++  {0x1640u, "keymap_rp/03/001.png"},
++  {0x1641u, "keymap_rp/03/002.png"},
++  {0x1642u, "keymap_rp/03/003.png"},
++  {0x1643u, "keymap_rp/03/004.png"},
++  {0x1644u, "keymap_rp/03/005.png"},
++  {0x1645u, "keymap_rp/03/006.png"},
++  {0x1646u, "keymap_rp/03/007.png"},
++  {0x1647u, "keymap_rp/03/008.png"},
++  {0x1648u, "keymap_rp/03/0010.png"},
++  {0x1650u, "keymap_rp/04/001.png"},
++  {0x1651u, "keymap_rp/04/002.png"},
++  {0x1652u, "keymap_rp/04/003.png"},
++  {0x1653u, "keymap_rp/04/004.png"},
++  {0x1654u, "keymap_rp/04/005.png"},
++  {0x1655u, "keymap_rp/04/006.png"},
++  {0x1656u, "keymap_rp/04/007.png"},
++  {0x1657u, "keymap_rp/04/008.png"},
++  {0x1658u, "keymap_rp/04/009.png"},
++  {0x1659u, "keymap_rp/04/010.png"},
++  {0x1660u, "keymap_rp/05/001.png"},
++  {0x1661u, "keymap_rp/05/002.png"},
++  {0x1662u, "keymap_rp/05/003.png"},
++  {0x1663u, "keymap_rp/05/004.png"},
++  {0x1664u, "keymap_rp/05/005.png"},
++  {0x1665u, "keymap_rp/05/006.png"},
++  {0x1666u, "keymap_rp/05/007.png"},
++  {0x1667u, "keymap_rp/05/008.png"},
++  {0x1668u, "keymap_rp/05/009.png"},
++  {0x1669u, "keymap_rp/05/010.png"},
++  {0x1670u, "keymap_rp/06/001.png"},
++  {0x1671u, "keymap_rp/06/002.png"},
++  {0x1672u, "keymap_rp/06/003.png"},
++  {0x1673u, "keymap_rp/06/004.png"},
++  {0x1674u, "keymap_rp/06/005.png"},
++  {0x1675u, "keymap_rp/06/006.png"},
++  {0x1676u, "keymap_rp/06/007.png"},
++  {0x1677u, "keymap_rp/06/008.png"},
++  {0x1678u, "keymap_rp/06/009.png"},
++  {0x1679u, "keymap_rp/06/010.png"},
++  {0x1680u, "keymap_rp/07/001.png"},
++  {0x1681u, "keymap_rp/07/002.png"},
++  {0x1682u, "keymap_rp/07/003.png"},
++  {0x1683u, "keymap_rp/07/004.png"},
++  {0x1684u, "keymap_rp/07/005.png"},
++  {0x1685u, "keymap_rp/07/006.png"},
++  {0x1686u, "keymap_rp/07/007.png"},
++  {0x1687u, "keymap_rp/07/008.png"},
++  {0x1688u, "keymap_rp/07/009.png"},
++  {0x1689u, "keymap_rp/07/010.png"},
++  {0x1690u, "keymap_rp/08/001.png"},
++  {0x1691u, "keymap_rp/08/002.png"},
++  {0x1692u, "keymap_rp/08/003.png"},
++  {0x1693u, "keymap_rp/08/004.png"},
++  {0x1694u, "keymap_rp/08/005.png"},
++  {0x1695u, "keymap_rp/08/006.png"},
++  {0x1696u, "keymap_rp/08/007.png"},
++  {0x1697u, "keymap_rp/08/008.png"},
++  {0x1698u, "keymap_rp/08/009.png"},
++  {0x1699u, "keymap_rp/08/010.png"},
++  {0x16A0u, "keymap_rp/09/001.png"},
++  {0x16A1u, "keymap_rp/09/002.png"},
++  {0x16A2u, "keymap_rp/09/003.png"},
++  {0x16A3u, "keymap_rp/09/004.png"},
++  {0x16A4u, "keymap_rp/09/005.png"},
++  {0x16A5u, "keymap_rp/09/006.png"},
++  {0x16A6u, "keymap_rp/09/007.png"},
++  {0x16A7u, "keymap_rp/09/008.png"},
++  {0x16A8u, "keymap_rp/09/009.png"},
++  {0x16A9u, "keymap_rp/09/010.png"},
++  {0x16B0u, "keymap_rp/10/001.png"},
++  {0x16B1u, "keymap_rp/10/002.png"},
++  {0x16B2u, "keymap_rp/10/003.png"},
++  {0x16B3u, "keymap_rp/10/004.png"},
++  {0x16B4u, "keymap_rp/10/005.png"},
++  {0x16B5u, "keymap_rp/10/006.png"},
++  {0x16B6u, "keymap_rp/10/007.png"},
++  {0x16B7u, "keymap_rp/10/008.png"},
++  {0x16B8u, "keymap_rp/10/009.png"},
++  {0x16B9u, "keymap_rp/10/010.png"},
++  {0x16C0u, "keymap_rp/11/001.png"},
++  {0x16C1u, "keymap_rp/11/002.png"},
++  {0x16C2u, "keymap_rp/11/003.png"},
++  {0x16C3u, "keymap_rp/11/004.png"},
++  {0x16C4u, "keymap_rp/11/005.png"},
++  {0x16C5u, "keymap_rp/11/006.png"},
++  {0x16C6u, "keymap_rp/11/007.png"},
++  {0x16C7u, "keymap_rp/11/008.png"},
++  {0x16C8u, "keymap_rp/11/009.png"},
++  {0x16C9u, "keymap_rp/11/010.png"},
++  {0x16D0u, "keymap_rp/12/001.png"},
++  {0x16D1u, "keymap_rp/12/002.png"},
++  {0x16D2u, "keymap_rp/12/003.png"},
++  {0x16D3u, "keymap_rp/12/004.png"},
++  {0x16D4u, "keymap_rp/12/005.png"},
++  {0x16D5u, "keymap_rp/12/006.png"},
++  {0x16D6u, "keymap_rp/12/007.png"},
++  {0x16D7u, "keymap_rp/12/008.png"},
++  {0x16D8u, "keymap_rp/12/009.png"},
++  {0x16D9u, "keymap_rp/12/010.png"},
++  {0x16E0u, "keymap_rp/13/001.png"},
++  {0x16E1u, "keymap_rp/13/002.png"},
++  {0x16E2u, "keymap_rp/13/003.png"},
++  {0x16E3u, "keymap_rp/13/004.png"},
++  {0x16E4u, "keymap_rp/13/005.png"},
++  {0x16E5u, "keymap_rp/13/006.png"},
++  {0x16E6u, "keymap_rp/13/007.png"},
++  {0x16E7u, "keymap_rp/13/008.png"},
++  {0x16E8u, "keymap_rp/13/009.png"},
++  {0x16E9u, "keymap_rp/13/010.png"},
++  {0x16F0u, "keymap_rp/14/001.png"},
++  {0x16F1u, "keymap_rp/14/002.png"},
++  {0x16F2u, "keymap_rp/14/003.png"},
++  {0x16F3u, "keymap_rp/14/004.png"},
++  {0x16F4u, "keymap_rp/14/005.png"},
++  {0x16F5u, "keymap_rp/14/006.png"},
++  {0x16F6u, "keymap_rp/14/007.png"},
++  {0x16F7u, "keymap_rp/14/008.png"},
++  {0x16F8u, "keymap_rp/14/009.png"},
++  {0x16F9u, "keymap_rp/14/010.png"},
++  {0x1700u, "keymap_rp/15/001.png"},
++  {0x1701u, "keymap_rp/15/002.png"},
++  {0x1702u, "keymap_rp/15/003.png"},
++  {0x1703u, "keymap_rp/15/004.png"},
++  {0x1704u, "keymap_rp/15/005.png"},
++  {0x1705u, "keymap_rp/15/006.png"},
++  {0x1706u, "keymap_rp/15/007.png"},
++  {0x1707u, "keymap_rp/15/008.png"},
++  {0x1708u, "keymap_rp/15/009.png"},
++  {0x1709u, "keymap_rp/15/010.png"},
++  {0x1710u, "keymap_rp/16/001.png"},
++  {0x1711u, "keymap_rp/16/002.png"},
++  {0x1712u, "keymap_rp/16/003.png"},
++  {0x1713u, "keymap_rp/16/004.png"},
++  {0x1714u, "keymap_rp/16/005.png"},
++  {0x1715u, "keymap_rp/16/006.png"},
++  {0x1716u, "keymap_rp/16/007.png"},
++  {0x1717u, "keymap_rp/16/008.png"},
++  {0x1718u, "keymap_rp/16/009.png"},
++  {0x1719u, "keymap_rp/16/010.png"},
++  {0x1720u, "keymap_rp/17/001.png"},
++  {0x1721u, "keymap_rp/17/002.png"},
++  {0x1722u, "keymap_rp/17/003.png"},
++  {0x1723u, "keymap_rp/17/004.png"},
++  {0x1724u, "keymap_rp/17/005.png"},
++  {0x1725u, "keymap_rp/17/006.png"},
++  {0x1726u, "keymap_rp/17/007.png"},
++  {0x1727u, "keymap_rp/17/008.png"},
++  {0x1728u, "keymap_rp/17/009.png"},
++  {0x1729u, "keymap_rp/17/010.png"},
++  {0x1730u, "keymap_rp/18/001.png"},
++  {0x1731u, "keymap_rp/18/002.png"},
++  {0x1732u, "keymap_rp/18/003.png"},
++  {0x1733u, "keymap_rp/18/004.png"},
++  {0x1734u, "keymap_rp/18/005.png"},
++  {0x1735u, "keymap_rp/18/006.png"},
++  {0x1736u, "keymap_rp/18/007.png"},
++  {0x1737u, "keymap_rp/18/008.png"},
++  {0x1738u, "keymap_rp/18/009.png"},
++  {0x1739u, "keymap_rp/18/010.png"},
++  {0x1740u, "keymap_rp/19/001.png"},
++  {0x1741u, "keymap_rp/19/002.png"},
++  {0x1742u, "keymap_rp/19/003.png"},
++  {0x1743u, "keymap_rp/19/004.png"},
++  {0x1744u, "keymap_rp/19/005.png"},
++  {0x1745u, "keymap_rp/19/006.png"},
++  {0x1746u, "keymap_rp/19/007.png"},
++  {0x1747u, "keymap_rp/19/008.png"},
++  {0x1748u, "keymap_rp/19/009.png"},
++  {0x1749u, "keymap_rp/19/010.png"},
++  {0x1750u, "keymap_rp/20/001.png"},
++  {0x1751u, "keymap_rp/20/002.png"},
++  {0x1752u, "keymap_rp/20/003.png"},
++  {0x1753u, "keymap_rp/20/004.png"},
++  {0x1754u, "keymap_rp/20/005.png"},
++  {0x1755u, "keymap_rp/20/006.png"},
++  {0x1756u, "keymap_rp/20/007.png"},
++  {0x1757u, "keymap_rp/20/008.png"},
++  {0x1758u, "keymap_rp/20/009.png"},
++  {0x1759u, "keymap_rp/20/010.png"},
++  {0x1760u, "keymap_rp/21/001.png"},
++  {0x1761u, "keymap_rp/21/002.png"},
++  {0x1762u, "keymap_rp/21/003.png"},
++  {0x1763u, "keymap_rp/21/004.png"},
++  {0x1764u, "keymap_rp/21/005.png"},
++  {0x1765u, "keymap_rp/21/006.png"},
++  {0x1766u, "keymap_rp/21/007.png"},
++  {0x1767u, "keymap_rp/21/008.png"},
++  {0x1768u, "keymap_rp/21/009.png"},
++  {0x1769u, "keymap_rp/21/010.png"},
++  {0x1770u, "keymap_rp/22/001.png"},
++  {0x1771u, "keymap_rp/22/002.png"},
++  {0x1772u, "keymap_rp/22/003.png"},
++  {0x1773u, "keymap_rp/22/004.png"},
++  {0x1774u, "keymap_rp/22/005.png"},
++  {0x1775u, "keymap_rp/22/006.png"},
++  {0x1776u, "keymap_rp/22/007.png"},
++  {0x1777u, "keymap_rp/22/008.png"},
++  {0x1778u, "keymap_rp/22/009.png"},
++  {0x1779u, "keymap_rp/22/010.png"},
++  {0x1780u, "keymap_rp/23/001.png"},
++  {0x1781u, "keymap_rp/23/002.png"},
++  {0x1782u, "keymap_rp/23/003.png"},
++  {0x1783u, "keymap_rp/23/004.png"},
++  {0x1784u, "keymap_rp/23/005.png"},
++  {0x1785u, "keymap_rp/23/006.png"},
++  {0x1786u, "keymap_rp/23/007.png"},
++  {0x1787u, "keymap_rp/23/008.png"},
++  {0x1788u, "keymap_rp/23/009.png"},
++  {0x1789u, "keymap_rp/23/010.png"},
++  {0x1790u, "keymap_rp/24/001.png"},
++  {0x1791u, "keymap_rp/24/002.png"},
++  {0x1792u, "keymap_rp/24/003.png"},
++  {0x1793u, "keymap_rp/24/004.png"},
++  {0x1794u, "keymap_rp/24/005.png"},
++  {0x1795u, "keymap_rp/24/006.png"},
++  {0x1796u, "keymap_rp/24/007.png"},
++  {0x1797u, "keymap_rp/24/008.png"},
++  {0x1798u, "keymap_rp/24/009.png"},
++  {0x1799u, "keymap_rp/24/010.png"},
++  {0x17A0u, "keymap_rp/25/001.png"},
++  {0x17A1u, "keymap_rp/25/002.png"},
++  {0x17A2u, "keymap_rp/25/003.png"},
++  {0x17A3u, "keymap_rp/25/004.png"},
++  {0x17A4u, "keymap_rp/25/005.png"},
++  {0x17A5u, "keymap_rp/25/006.png"},
++  {0x17A6u, "keymap_rp/25/007.png"},
++  {0x17A7u, "keymap_rp/25/008.png"},
++  {0x17A8u, "keymap_rp/25/009.png"},
++  {0x17A9u, "keymap_rp/25/010.png"},
++  {0x17B0u, "keymap_rp/26/001.png"},
++  {0x17B1u, "keymap_rp/26/002.png"},
++  {0x17B2u, "keymap_rp/26/003.png"},
++  {0x17B3u, "keymap_rp/26/004.png"},
++  {0x17B4u, "keymap_rp/26/005.png"},
++  {0x17B5u, "keymap_rp/26/006.png"},
++  {0x17B6u, "keymap_rp/26/007.png"},
++  {0x17B7u, "keymap_rp/26/008.png"},
++  {0x17B8u, "keymap_rp/26/009.png"},
++  {0x17B9u, "keymap_rp/26/010.png"},
++  {0x17C0u, "keymap_rp/27/001.png"},
++  {0x17C1u, "keymap_rp/27/002.png"},
++  {0x17C2u, "keymap_rp/27/003.png"},
++  {0x17C3u, "keymap_rp/27/004.png"},
++  {0x17C4u, "keymap_rp/27/005.png"},
++  {0x17C5u, "keymap_rp/27/006.png"},
++  {0x17C6u, "keymap_rp/27/007.png"},
++  {0x17C7u, "keymap_rp/27/008.png"},
++  {0x17C8u, "keymap_rp/27/009.png"},
++  {0x17C9u, "keymap_rp/27/010.png"},
++  {0x17D0u, "keymap_rp/28/001.png"},
++  {0x17D1u, "keymap_rp/28/002.png"},
++  {0x17D2u, "keymap_rp/28/003.png"},
++  {0x17D3u, "keymap_rp/28/004.png"},
++  {0x17D4u, "keymap_rp/28/005.png"},
++  {0x17D5u, "keymap_rp/28/006.png"},
++  {0x17D6u, "keymap_rp/28/007.png"},
++  {0x17D7u, "keymap_rp/28/008.png"},
++  {0x17D8u, "keymap_rp/28/009.png"},
++  {0x17D9u, "keymap_rp/28/010.png"},
++  {0x17E0u, "keymap_rp/29/001.png"},
++  {0x17E1u, "keymap_rp/29/002.png"},
++  {0x17E2u, "keymap_rp/29/003.png"},
++  {0x17E3u, "keymap_rp/29/004.png"},
++  {0x17E4u, "keymap_rp/29/005.png"},
++  {0x17E5u, "keymap_rp/29/006.png"},
++  {0x17E6u, "keymap_rp/29/007.png"},
++  {0x17E7u, "keymap_rp/29/008.png"},
++  {0x17E8u, "keymap_rp/29/009.png"},
++  {0x17E9u, "keymap_rp/29/010.png"},
++  {0x17F0u, "keymap_rp/30/001.png"},
++  {0x17F1u, "keymap_rp/30/002.png"},
++  {0x17F2u, "keymap_rp/30/003.png"},
++  {0x17F3u, "keymap_rp/30/004.png"},
++  {0x17F4u, "keymap_rp/30/005.png"},
++  {0x17F5u, "keymap_rp/30/006.png"},
++  {0x17F6u, "keymap_rp/30/007.png"},
++  {0x17F7u, "keymap_rp/30/008.png"},
++  {0x17F8u, "keymap_rp/30/009.png"},
++  {0x17F9u, "keymap_rp/30/010.png"},
++}};
++
++inline std::string_view GetEntryNameByType(uint32_t type) noexcept {
++  const auto it = std::lower_bound(
++      kPkgEntryNames.begin(), kPkgEntryNames.end(), type,
++      [](const PkgEntryName &entry, uint32_t value) { return entry.type < value; });
++  if (it != kPkgEntryNames.end() && it->type == type)
++    return it->name;
++  return {};
++}
++
++}} // namespace NArchive::NPS4PKG
+diff --git a/NanaZip.Core/NanaZip.Core.vcxproj b/NanaZip.Core/NanaZip.Core.vcxproj
+index 95cb2b7e..1b2a1645 100644
+--- a/NanaZip.Core/NanaZip.Core.vcxproj
++++ b/NanaZip.Core/NanaZip.Core.vcxproj
+@@ -67,6 +67,8 @@
+     <ClCompile Include="Extensions\ZArchive\src\zarchivereader.cpp" />
+     <ClCompile Include="Extensions\ZArchive\src\zarchivewriter.cpp" />
+     <ClCompile Include="Extensions\ZArchive\ZArchiveHandler.cpp" />
++    <ClCompile Include="Extensions\Ps4Pkg\Ps4PkgCrypto.cpp" />
++    <ClCompile Include="Extensions\Ps4Pkg\Ps4PkgHandler.cpp" />
+     <ClCompile Include="SevenZip\CPP\7zip\Archive\7z\7zDecode.cpp" />
+     <ClCompile Include="SevenZip\CPP\7zip\Archive\7z\7zEncode.cpp" />
+     <ClCompile Include="SevenZip\CPP\7zip\Archive\7z\7zExtract.cpp" />
+@@ -338,6 +340,9 @@
+     <ClInclude Include="Extensions\ZArchive\include\zarchive\zarchivereader.h" />
+     <ClInclude Include="Extensions\ZArchive\include\zarchive\zarchivewriter.h" />
+     <ClInclude Include="Extensions\ZArchive\src\sha_256.h" />
++    <ClInclude Include="Extensions\Ps4Pkg\Ps4PkgCrypto.h" />
++    <ClInclude Include="Extensions\Ps4Pkg\Ps4PkgKeys.h" />
++    <ClInclude Include="Extensions\Ps4Pkg\Ps4PkgTypes.h" />
+     <ClInclude Include="SevenZip\CPP\7zip\Archive\7z\7zCompressionMode.h" />
+     <ClInclude Include="SevenZip\CPP\7zip\Archive\7z\7zDecode.h" />
+     <ClInclude Include="SevenZip\CPP\7zip\Archive\7z\7zEncode.h" />
+diff --git a/NanaZip.Core/NanaZip.Core.vcxproj.filters b/NanaZip.Core/NanaZip.Core.vcxproj.filters
+index 37fcf92a..30fd5482 100644
+--- a/NanaZip.Core/NanaZip.Core.vcxproj.filters
++++ b/NanaZip.Core/NanaZip.Core.vcxproj.filters
+@@ -79,6 +79,9 @@
+     <Filter Include="Extensions\ZArchive">
+       <UniqueIdentifier>{3e3cbacb-9a11-4dce-8988-f168e0a9821a}</UniqueIdentifier>
+     </Filter>
++    <Filter Include="Extensions\Ps4Pkg">
++      <UniqueIdentifier>{7b4d2e91-5c38-4f6a-a1d0-8e2c9f4b6a12}</UniqueIdentifier>
++    </Filter>
+   </ItemGroup>
+   <ItemGroup>
+     <None Include="SevenZip\ASM\x86\7zAsm.asm">
+@@ -950,6 +953,12 @@
+     <ClCompile Include="Extensions\ZArchive\ZArchiveHandler.cpp">
+       <Filter>Extensions\ZArchive</Filter>
+     </ClCompile>
++    <ClCompile Include="Extensions\Ps4Pkg\Ps4PkgCrypto.cpp">
++      <Filter>Extensions\Ps4Pkg</Filter>
++    </ClCompile>
++    <ClCompile Include="Extensions\Ps4Pkg\Ps4PkgHandler.cpp">
++      <Filter>Extensions\Ps4Pkg</Filter>
++    </ClCompile>
+   </ItemGroup>
+   <ItemGroup>
+     <ClInclude Include="SevenZip\C\7zCrc.h">
+@@ -1708,6 +1717,15 @@
+     <ClInclude Include="Extensions\ZArchive\src\sha_256.h">
+       <Filter>Extensions\ZArchive</Filter>
+     </ClInclude>
++    <ClInclude Include="Extensions\Ps4Pkg\Ps4PkgCrypto.h">
++      <Filter>Extensions\Ps4Pkg</Filter>
++    </ClInclude>
++    <ClInclude Include="Extensions\Ps4Pkg\Ps4PkgKeys.h">
++      <Filter>Extensions\Ps4Pkg</Filter>
++    </ClInclude>
++    <ClInclude Include="Extensions\Ps4Pkg\Ps4PkgTypes.h">
++      <Filter>Extensions\Ps4Pkg</Filter>
++    </ClInclude>
+   </ItemGroup>
+   <ItemGroup>
+     <Text Include="SevenZip\CPP\7zip\Guid.txt">
+diff --git a/NanaZipPackage/Package.appxmanifest b/NanaZipPackage/Package.appxmanifest
+index eb03ddaa..7b031619 100644
+--- a/NanaZipPackage/Package.appxmanifest
++++ b/NanaZipPackage/Package.appxmanifest
+@@ -119,6 +119,7 @@
+               <uap:FileType>.lzma2</uap:FileType>
+               <uap:FileType>.ntfs</uap:FileType>
+               <uap:FileType>.nupkg</uap:FileType>
++              <uap:FileType>.pkg</uap:FileType>
+               <uap:FileType>.rar</uap:FileType>
+               <uap:FileType>.rpm</uap:FileType>
+               <uap:FileType>.squashfs</uap:FileType>
+-- 
+2.54.0.windows.1
+
